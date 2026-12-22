@@ -123,6 +123,28 @@ int main() {
     CHECK(!d.worthwhile(r, 100));  // another recording
     d.clear();
     CHECK(!d.worthwhile(r, 4));
+
+    // a recording the GPU decoded first: caught up between windows, then decoded here with the same result
+    Net a;
+    for (uint32_t i = 0; i < Net::NOUT * Net::HD; ++i) a.jw.push_back(rnd());
+    for (uint32_t i = 0; i < Net::NOUT; ++i) a.jb.push_back(i == Net::BLANK ? 0.3f : 0.f);
+    Net b = a;
+    std::vector<float> E(100 * Net::HD);
+    for (float & v : E) v = 2.f * rnd();
+    std::vector<uint32_t> want(1 + 6 * 1016), have(1 + 6 * 1016);
+    TdtCpu gpu, c;
+    CHECK(gpu.decode(b, E.data(), 100, 1016, 10, ~0u, want.data()) && want[0] > 2 * TdtCpu::CATCH_UP);
+    c.begin(x.data(), nx);
+    c.note(want.data(), 1016);
+    c.begin(x.data(), nx);
+    CHECK(c.same && !c.worthwhile(a, 100));
+    int rounds = 0;
+    while (!c.worthwhile(a, 100)) {
+        c.catch_up(a);
+        CHECK(c.steps <= TdtCpu::CATCH_UP && ++rounds < 100);
+    }
+    CHECK(rounds > 1 && c.decode(a, E.data(), 100, 1016, 10, TdtCpu::budget(100), have.data()));
+    CHECK(std::equal(want.begin(), want.begin() + 1 + 6 * want[0], have.begin()));
     puts("ok");
 }
 """

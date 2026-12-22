@@ -1556,6 +1556,10 @@ int main(int argc, char ** argv) {
                             const uint32_t fr[2] = { cnt != ~0u ? U[aSpans + 1 + 4 * TD.maxspans] : 0, cnt != ~0u ? U[aSpans + 2 + 4 * TD.maxspans] : 0 };
                             fwrite(fr, 4, 2, stdout);
                             fflush(stdout);
+                            if (cnt != ~0u && dec_on && tdt_cpu.same && TD.trie == ~0u && dec_env != "gpu") {
+                                rs.init((const _Float16 *) wptr, W);
+                                tdt_cpu.catch_up(rs);
+                            }
                         }
                     }
                 }

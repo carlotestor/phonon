@@ -11,6 +11,7 @@
 
 struct TdtCpu {
     static constexpr uint32_t HEAD = 1600;  // samples that identify a recording: 0.1 s, pa's shortest audio request
+    static constexpr uint32_t CATCH_UP = 16;  // LSTM steps between windows (about 2 ms on an M4 Max)
     static constexpr uint32_t SHORT = 16;   // encoder frames up to which a new recording starts here, filling the cache
 
     std::vector<uint32_t> gtok;  // tokens whose pred rows g[1 ..] are valid
@@ -75,19 +76,10 @@ struct TdtCpu {
     // out is then incomplete, and the states computed so far stay cached.
     template <class R>
     bool decode(R & rs, const float * E, uint32_t T, uint32_t maxout, uint32_t max_symbols, uint32_t max_new, uint32_t * out) {
-        constexpr uint32_t HD = R::HD, SD = R::SD, NOUT = R::NOUT, NTOK = R::NTOK, BLANK = R::BLANK;
+        constexpr uint32_t HD = R::HD, NOUT = R::NOUT, NTOK = R::NTOK, BLANK = R::BLANK;
         const float max_entropy = logf((float) NTOK);
         steps = reused = frames = 0;
-        if (rs.cst.empty()) {
-            rs.cst.assign(SD, 0.f);
-            rs.first_step(rs.cst.data());
-            rs.ctoks.clear();
-        }
-        if (g.empty()) {
-            g.resize(HD);
-            rs.pred_batch(1, rs.cst.data(), g.data());
-            gtok.clear();
-        }
+        start(rs);
         float z[HD], l[NOUT], e[NTOK], p[NTOK];
         uint32_t n = 0, step = 0, run = 0;
         while (step < T) {
@@ -135,7 +127,28 @@ struct TdtCpu {
         return true;
     }
 
+    // Between windows of one recording: cache states for tokens the GPU decoded or an earlier word's change left stale.
+    template <class R> void catch_up(R & rs) {
+        start(rs);
+        steps = reused = 0;
+        for (uint32_t n = 0; n < last.size(); ++n)
+            if (!advance(rs, n, last[n], CATCH_UP)) break;
+    }
+
 private:
+    template <class R> void start(R & rs) {
+        if (rs.cst.empty()) {
+            rs.cst.assign(R::SD, 0.f);
+            rs.first_step(rs.cst.data());
+            rs.ctoks.clear();
+        }
+        if (g.empty()) {
+            g.resize(R::HD);
+            rs.pred_batch(1, rs.cst.data(), g.data());
+            gtok.clear();
+        }
+    }
+
     // Make state and pred row n + 1 follow token `tok`, reusing the cached path while it matches.
     template <class R> bool advance(R & rs, uint32_t n, uint32_t tok, uint32_t max_new) {
         constexpr uint32_t HD = R::HD, SD = R::SD;
