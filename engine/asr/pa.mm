@@ -5,6 +5,7 @@
 #import <Metal/Metal.h>
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
+#include "pa_tdt_cpu.hpp"
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -501,12 +502,17 @@ struct Rescorer {
             cblas_sgemv(CblasRowMajor, CblasNoTrans, rows, cols, 1.f, W, cols, X + (size_t) i * ldx, 1, beta, Y + (size_t) i * ldy, 1);
     }
     static void cell(const float * gate, float * c, float * h, bool first) {  // gate rows [i | f | g | o]
+        float ex[G4], tg[HD];
+        const int n4 = (int) G4, n1 = (int) HD;
+        for (uint32_t r = 0; r < G4; ++r) ex[r] = -gate[r];
+        vvexpf(ex, ex, &n4);
+        vvtanhf(tg, gate + 2 * HD, &n1);
         for (uint32_t u = 0; u < HD; ++u) {
-            const float i = sigm(gate[u]), f = sigm(gate[HD + u]), g = tanh_c(gate[2 * HD + u]), o = sigm(gate[3 * HD + u]);
-            const float cn = first ? i * g : f * c[u] + i * g;
-            c[u] = cn;
-            h[u] = o * tanh_c(cn);
+            const float in = tg[u] / (1.f + ex[u]);
+            c[u] = first ? in : c[u] / (1.f + ex[HD + u]) + in;
         }
+        vvtanhf(h, c, &n1);
+        for (uint32_t u = 0; u < HD; ++u) h[u] /= 1.f + ex[3 * HD + u];
     }
     // the first prediction-net run (no token: zero input and state) -> o
     void first_step(float * o) {
@@ -1262,6 +1268,11 @@ int main(int argc, char ** argv) {
         uint32_t * U = (uint32_t *) A;
         TdtCtl * CT = (TdtCtl *) (U + aS);
         int last_slots = 0, last_chunks = 0;
+        // PA_DECODE=cpu or gpu forces a decoder; by default the CPU takes the windows its cached states mostly cover.
+        const std::string dec_env = getenv("PA_DECODE") ? getenv("PA_DECODE") : "";
+        Rescorer rs;
+        TdtCpu tdt_cpu;
+        bool last_dec_cpu = false;
         auto encode_slots = [&](id<MTLComputeCommandEncoder> e, int n) {
             [e setBytes:&TD length:sizeof TD atIndex:0];
             [e setBuffer:wbuf offset:0 atIndex:1];
@@ -1298,6 +1309,10 @@ int main(int argc, char ** argv) {
             CT->joint_args[0] = TDT_NSL;
             CT->joint_args[1] = CT->nf;
             const double t0 = now();
+            // The encoder overwrites the audio, so choose the decoder first. Boosting and debug records need the GPU's.
+            tdt_cpu.begin(gpu_mel ? A + aWav : nullptr, nwav);
+            const bool try_cpu = dec_on && TD.trie == ~0u && dbg_step == ~0u && dec_env != "gpu" &&
+                                 (dec_env == "cpu" || tdt_cpu.worthwhile(rs, Tv));
             id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
             encode(e);
@@ -1306,7 +1321,18 @@ int main(int argc, char ** argv) {
             [cb commit];
             g2 = 0;
             last_slots = last_chunks = 0;
-            if (dec_on) {
+            last_dec_cpu = false;
+            if (try_cpu) {
+                [cb waitUntilCompleted];
+                if (cb.status == MTLCommandBufferStatusCompleted) {
+                    const double td = now();
+                    rs.init((const _Float16 *) wptr, W);
+                    last_dec_cpu = tdt_cpu.decode(rs, A + aE, Tv, maxout, TD.max_symbols, dec_env == "cpu" ? ~0u : TdtCpu::budget(Tv), U + aOut);
+                    if (last_dec_cpu) U[aSpans] = U[aSpans + 1 + 4 * TD.maxspans] = U[aSpans + 2 + 4 * TD.maxspans] = 0;
+                    g2 = (now() - td) * 1e3;
+                }
+            }
+            if (dec_on && !last_dec_cpu) {
                 // a slot per emitted token, plus one per run of blanks longer than a joint batch, plus rollbacks.
                 // Measured on 402 windows (public and owner, with and without the dictionary): at most 0.73 slots
                 // per frame on windows under 82 s, so 0.6 T + 12 covers them in one chunk; a slot past the end costs
@@ -1332,6 +1358,7 @@ int main(int argc, char ** argv) {
             [cb waitUntilCompleted];
             const double t2 = now();
             if (cb.status == MTLCommandBufferStatusError) { fprintf(stderr, "GPU error: %s\n", cb.error.localizedDescription.UTF8String); return false; }
+            if (dec_on) tdt_cpu.note(U + aOut, maxout);
             g1 = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
             wall = (t2 - t0) * 1e3;
             cpu = (t1 - t0) * 1e3;
@@ -1375,7 +1402,6 @@ int main(int argc, char ** argv) {
             // log P(heard), log P(cand) (-inf for an invalid job, a job past the 64th, or no decoded window)
             // n = 0xFFFFFFFD: idle trim: release Rescorer heap and mark abuf volatile -> uint32 0
             // n = 0xFFFFFFFC: key-down prewarm: restore abuf non-volatile & advise OS to page in weights -> uint32 0 (ok) / 1 (err)
-            Rescorer rs;
             uint32_t eTv = 0;  // encoder frames of the last window decoded (its E at A + aE); 0: none
             bool abuf_volatile = false;
             const bool force_empty_trim = getenv("PA_TRIM_PURGE_EMPTY") && atoi(getenv("PA_TRIM_PURGE_EMPTY"));
@@ -1401,6 +1427,7 @@ int main(int argc, char ** argv) {
                 @autoreleasepool {
                     if (n == 0xFFFFFFFDu) {
                         rs.release();
+                        tdt_cpu.clear();
                         eTv = 0;
                         if (!abuf_volatile) {
                             [abuf setPurgeableState:force_empty_trim ? MTLPurgeableStateEmpty : MTLPurgeableStateVolatile];
@@ -1416,6 +1443,7 @@ int main(int argc, char ** argv) {
                         fwrite(&st, 4, 1, stdout);
                         fflush(stdout);
                         if (!ok) keep_going = false;
+                        else if (dec_on && TD.trie == ~0u && dec_env != "gpu") rs.init((const _Float16 *) wptr, W);
                     } else if (!ensure_abuf()) {
                         keep_going = false;
                     } else if (n == 0xFFFFFFFEu) {
@@ -1513,7 +1541,9 @@ int main(int argc, char ** argv) {
                             uint32_t cnt = ~0u;
                             if (ok && set_window(frames) && run_pass(g1, g2, wall, cpu)) cnt = std::min(U[aOut], maxout);
                             eTv = cnt != ~0u ? Tv : 0;
-                            if (getenv("PA_VERBOSE")) fprintf(stderr, "pa serve: T %u, decode %u of %d slots in %d chunks, %.3f ms\n", Tv, CT->slots, last_slots, last_chunks, g2);
+                            if (getenv("PA_VERBOSE") && last_dec_cpu)
+                                fprintf(stderr, "pa serve: T %u, CPU decode, %u LSTM steps, %u reused, %.3f ms\n", Tv, tdt_cpu.steps, tdt_cpu.reused, g2);
+                            else if (getenv("PA_VERBOSE")) fprintf(stderr, "pa serve: T %u, decode %u of %d slots in %d chunks, %.3f ms\n", Tv, CT->slots, last_slots, last_chunks, g2);
                             const uint32_t hdr = cnt == ~0u ? ~0u : (cnt | PA_HDR_V2_FLAG);
                             fwrite(&hdr, 4, 1, stdout);
                             if (cnt != ~0u) fwrite(U + aOut + 1, 4, (size_t) TDT_OUT_STRIDE * cnt, stdout);
@@ -1535,7 +1565,9 @@ int main(int argc, char ** argv) {
         }
 
         double best_gpu = 1e9, best_dec = 1e9, best_wall = 1e9, enc_cpu = 0;
+        const bool cold_decode = !getenv("PA_DECODE_WARM");  // repetitions of one clip would otherwise reuse every state
         for (int r = 0; r < reps; ++r) {
+            if (cold_decode) { rs.ctoks.clear(); rs.cst.clear(); tdt_cpu.clear(); }
             if (!gpu_mel && barg) memset(A + aMel, 0, (size_t) cTmb * F0 * 4);
             memcpy(A + (gpu_mel ? aWav : aMel), mel.data(), mel.size() * 4);
             double g1, g2, wall, cpu;
@@ -1549,7 +1581,8 @@ int main(int argc, char ** argv) {
         }
         printf("pa%s%s: mel %u -> T %u frames (bucket %u), %d dispatches, GEMM weights %.1f MB/pass (weights resident %.1f MB); encoder GPU min %.3f ms",
                qv.empty() ? "" : " ", qv.c_str(), Tm, Tv, T, n_disp, wbytes_pass / 1e6, (wsize - qsrc_bytes + qbytes) / 1e6, best_gpu);
-        if (dec_on) printf(", decode GPU min %.3f ms (%u of %d slots, %d chunks)", best_dec, CT->slots, last_slots, last_chunks);
+        if (last_dec_cpu) printf(", decode CPU min %.3f ms (%u LSTM steps, %u reused)", best_dec, tdt_cpu.steps, tdt_cpu.reused);
+        else if (dec_on) printf(", decode GPU min %.3f ms (%u of %d slots, %d chunks)", best_dec, CT->slots, last_slots, last_chunks);
         printf(", wall min %.3f ms (encode %.3f ms)\n", best_wall, enc_cpu);
         save_npy(argv[3], A + aX, Tv, D);
         if (getenv("PA_DUMP_E")) save_npy(getenv("PA_DUMP_E"), A + aE, Tv, HDd);  // debug: the joint's encoder projection
