@@ -6,6 +6,7 @@
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
 #include "pa_ane.hpp"
+#include "pa_ane_dec.hpp"
 #include "pa_tdt_cpu.hpp"
 
 #include <sys/mman.h>
@@ -1273,10 +1274,18 @@ int main(int argc, char ** argv) {
         pa_ane::AneEncoder ane;
         ane.init(wpath, wptr, wsize, wptr_file_backed, woff, serve ? cT : Tv, serve, barg, has_metal_only_flags);
         bool last_enc_ane = false;
-        // PA_DECODE: cpu or gpu for every window; by default the CPU decodes what the Neural Engine encoded.
+        // PA_DECODE: cpu, gpu or ane (experimental block decoder) for every window; by default the CPU decodes what the Neural Engine encoded.
         const std::string dec_env = getenv("PA_DECODE") ? getenv("PA_DECODE") : "";
         Rescorer rs;
         TdtCpu tdt_cpu;
+        pa_ane::AneDecoder ane_dec;
+        TdtBlocks blocks;
+        if (dec_env == "ane" && !ane_dec.init(wpath, wptr, wsize, woff)) return 1;
+        if (ane_dec.ready()) {
+            blocks.K = ane_dec.K();
+            blocks.SV = ane_dec.SV();
+            blocks.propose = [&](const float * E, uint32_t n, const float * s, float * o, int32_t * t) { return ane_dec.ready() && ane_dec.propose(E, n, s, o, t); };
+        }
         bool last_dec_cpu = false;
 
         // one pass over the window in A + aMel (set_window done): command buffer 1 = encoder + joint.enc projection,
@@ -1336,12 +1345,12 @@ int main(int argc, char ** argv) {
         };
         // The CPU decoder has no dictionary boosting or debug records; those windows stay on the GPU.
         auto use_cpu_decode = [&](bool enc_ane) {
-            return dec_on && TD.trie == ~0u && dbg_step == ~0u && dec_env != "gpu" && (enc_ane || dec_env == "cpu");
+            return dec_on && TD.trie == ~0u && dbg_step == ~0u && dec_env != "gpu" && (enc_ane || dec_env == "cpu" || dec_env == "ane");
         };
         auto run_decode_cpu = [&](double & g2) {
             const double t = now();
             rs.init((const _Float16 *) wptr, W);
-            tdt_cpu.decode(rs, A + aE, Tv, maxout, TD.max_symbols, U + aOut);
+            tdt_cpu.decode(rs, A + aE, Tv, maxout, TD.max_symbols, U + aOut, ane_dec.ready() ? &blocks : nullptr);
             U[aSpans] = U[aSpans + 1 + 4 * TD.maxspans] = U[aSpans + 2 + 4 * TD.maxspans] = 0;
             g2 = (now() - t) * 1e3;
             last_dec_cpu = true;
@@ -1620,7 +1629,10 @@ int main(int argc, char ** argv) {
             printf("pa%s%s: mel %u -> T %u frames (bucket %u), %d dispatches, GEMM weights %.1f MB/pass (weights resident %.1f MB); encoder GPU min %.3f ms",
                    qv.empty() ? "" : " ", qv.c_str(), Tm, Tv, T, n_disp, wbytes_pass / 1e6, (wsize - qsrc_bytes + qbytes) / 1e6, best_gpu);
         }
-        if (last_dec_cpu) printf(", decode CPU min %.3f ms (%u LSTM steps, %u reused, %u joint frames)", best_dec, tdt_cpu.steps, tdt_cpu.reused, tdt_cpu.frames);
+        if (last_dec_cpu && blocks.K) {
+            printf(", decode ANE min %.3f ms (%s: %u calls, last pass %.3f ms in calls, %u proposals used, %u corrected, %u joint frames)",
+                   best_dec, ane_dec.label().c_str(), blocks.calls, blocks.ms, tdt_cpu.reused, blocks.corrected, tdt_cpu.frames);
+        } else if (last_dec_cpu) printf(", decode CPU min %.3f ms (%u LSTM steps, %u reused, %u joint frames)", best_dec, tdt_cpu.steps, tdt_cpu.reused, tdt_cpu.frames);
         else if (dec_on) printf(", decode GPU min %.3f ms (%u of %d slots, %d chunks)", best_dec, CT->slots, last_slots, last_chunks);
         printf(", wall min %.3f ms (encode %.3f ms)\n", best_wall, enc_cpu);
         save_npy(argv[3], A + aX, Tv, D);

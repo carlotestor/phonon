@@ -980,6 +980,13 @@ public:
         return nm;
     }
 
+    std::string op_reduce_max(const std::string & x, int32_t axis, const std::vector<int64_t> & shape) {
+        const std::string nm = next_name("mx");
+        emit_op("reduce_max", { { "x", x }, { "axes", c_i32v({ axis }) }, { "keep_dims", c_bool(true) } },
+                { { nm, mil_dt::FLOAT16, shape } }, nm);
+        return nm;
+    }
+
     std::string op_softmax(const std::string & x, const std::vector<int64_t> & shape) {
         const std::string nm = next_name("sm");
         emit_op("softmax", { { "x", x }, { "axis", c_i32(-1) } }, { { nm, mil_dt::FLOAT16, shape } }, nm);
@@ -1065,10 +1072,14 @@ public:
     bool w4 = false;  // 1x1 conv weights as int4 instead of the weight mode's format
 
     std::string op_concat(const std::string & a, const std::string & b, int32_t axis, const std::vector<int64_t> & shape) {
-        const std::string nm = next_name("cat");
+        return op_concat(std::vector<std::string>{ a, b }, axis, shape);
+    }
+    std::string op_concat(const std::vector<std::string> & xs, int32_t axis, const std::vector<int64_t> & shape,
+                          const char * out_name = nullptr) {
+        const std::string nm = out_name ? std::string(out_name) : next_name("cat");
         PbBuf op, arg, e;
         op.f_str(1, "concat");
-        for (const std::string & v : { a, b }) {
+        for (const std::string & v : xs) {
             PbBuf bind;
             bind.f_str(1, v);
             arg.f_msg(1, bind);
@@ -1120,6 +1131,43 @@ inline void transpose_3x3_hw(const uint16_t * src, uint32_t count, std::vector<u
             for (int df = 0; df < 3; ++df)
                 d[df * 3 + dt] = s[dt * 3 + df];
     }
+}
+
+// Write model.mlmodel and Manifest.json into a package directory whose weights are already in place.
+inline bool write_mlpackage(const std::string & pkg_dir, const PbBuf & model) {
+    const std::string data_dir = pkg_dir + "/Data/com.apple.CoreML";
+    {   // Write Data/com.apple.CoreML/model.mlmodel
+        std::ofstream mf(data_dir + "/model.mlmodel", std::ios::binary);
+        if (!mf.good()) return false;
+        mf.write((const char *) model.b.data(), (std::streamsize) model.b.size());
+        if (!mf.good()) return false;
+    }
+    {   // Write Manifest.json matching Apple ModelPackage v1.0.0.
+        static const char * kManifest =
+            "{\n"
+            "    \"fileFormatVersion\": \"1.0.0\",\n"
+            "    \"itemInfoEntries\": {\n"
+            "        \"A0000000-0000-4000-8000-000000000001\": {\n"
+            "            \"author\": \"com.apple.CoreML\",\n"
+            "            \"description\": \"CoreML Model Specification\",\n"
+            "            \"name\": \"model.mlmodel\",\n"
+            "            \"path\": \"com.apple.CoreML/model.mlmodel\"\n"
+            "        },\n"
+            "        \"A0000000-0000-4000-8000-000000000002\": {\n"
+            "            \"author\": \"com.apple.CoreML\",\n"
+            "            \"description\": \"CoreML Model Weights\",\n"
+            "            \"name\": \"weights\",\n"
+            "            \"path\": \"com.apple.CoreML/weights\"\n"
+            "        }\n"
+            "    },\n"
+            "    \"rootModelIdentifier\": \"A0000000-0000-4000-8000-000000000001\"\n"
+            "}\n";
+        std::ofstream jf(pkg_dir + "/Manifest.json", std::ios::binary);
+        if (!jf.good()) return false;
+        jf.write(kManifest, (std::streamsize) strlen(kManifest));
+        if (!jf.good()) return false;
+    }
+    return true;
 }
 
 // Build an ANE-native 4D channels-first Core ML .mlpackage for one static encoder bucket Tb (Tmb = 8 * Tb).
@@ -1493,38 +1541,7 @@ inline bool build_parakeet_mlpackage(const std::string & pkg_dir, const uint16_t
     if (include_encoder_out) outputs.push_back({ x, { 1, D, 1, Tb } });
     PbBuf model = mb.finish(inputs, outputs, use_ios18);
 
-    {   // Write Data/com.apple.CoreML/model.mlmodel
-        std::ofstream mf(data_dir + "/model.mlmodel", std::ios::binary);
-        if (!mf.good()) return false;
-        mf.write((const char *) model.b.data(), (std::streamsize) model.b.size());
-        if (!mf.good()) return false;
-    }
-    {   // Write Manifest.json matching Apple ModelPackage v1.0.0.
-        static const char * kManifest =
-            "{\n"
-            "    \"fileFormatVersion\": \"1.0.0\",\n"
-            "    \"itemInfoEntries\": {\n"
-            "        \"A0000000-0000-4000-8000-000000000001\": {\n"
-            "            \"author\": \"com.apple.CoreML\",\n"
-            "            \"description\": \"CoreML Model Specification\",\n"
-            "            \"name\": \"model.mlmodel\",\n"
-            "            \"path\": \"com.apple.CoreML/model.mlmodel\"\n"
-            "        },\n"
-            "        \"A0000000-0000-4000-8000-000000000002\": {\n"
-            "            \"author\": \"com.apple.CoreML\",\n"
-            "            \"description\": \"CoreML Model Weights\",\n"
-            "            \"name\": \"weights\",\n"
-            "            \"path\": \"com.apple.CoreML/weights\"\n"
-            "        }\n"
-            "    },\n"
-            "    \"rootModelIdentifier\": \"A0000000-0000-4000-8000-000000000001\"\n"
-            "}\n";
-        std::ofstream jf(pkg_dir + "/Manifest.json", std::ios::binary);
-        if (!jf.good()) return false;
-        jf.write(kManifest, (std::streamsize) strlen(kManifest));
-        if (!jf.good()) return false;
-    }
-    return true;
+    return write_mlpackage(pkg_dir, model);
 }
 
 struct LogMelScratch {

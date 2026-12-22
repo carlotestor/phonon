@@ -4,10 +4,23 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <vector>
+
+// Tokens and states proposed a block at a time by another device; TdtCpu::decode checks each against the exact joint.
+struct TdtBlocks {
+    uint32_t K = 0, SV = 0;  // steps per block; floats per state: h0 c0 h1 c1, then the pred row
+    std::function<bool(const float * E, uint32_t n, const float * state, float * states, int32_t * toks)> propose;
+    std::vector<float> cur, states;
+    std::vector<int32_t> toks;
+    uint32_t k = 0, calls = 0, corrected = 0;
+    double ms = 0;
+    bool pending = false;
+};
 
 struct TdtCpu {
     std::vector<uint32_t> gtok;  // tokens whose pred rows g[1 ..] are valid
@@ -34,8 +47,9 @@ struct TdtCpu {
     }
 
     // Decode E [T][HD] into out: [0] token count, then per token {id, duration index, step, confidence, top-2 margin,
-    // runner-up id} (floats as bits), the layout tdt_decide writes.
-    template <class R> void decode(R & rs, const float * E, uint32_t T, uint32_t maxout, uint32_t max_symbols, uint32_t * out) {
+    // runner-up id} (floats as bits), the layout tdt_decide writes. With blk, the LSTM states come from its proposals.
+    template <class R> void decode(R & rs, const float * E, uint32_t T, uint32_t maxout, uint32_t max_symbols, uint32_t * out,
+                                   TdtBlocks * blk = nullptr) {
         constexpr uint32_t HD = R::HD, SD = R::SD, NOUT = R::NOUT, NTOK = R::NTOK, BLANK = R::BLANK;
         const float max_entropy = logf((float) NTOK);
         steps = reused = frames = 0;
@@ -49,10 +63,20 @@ struct TdtCpu {
             rs.pred_batch(1, rs.cst.data(), g.data());
             gtok.clear();
         }
+        if (blk) {
+            blk->cur.assign(rs.cst.begin(), rs.cst.begin() + SD);
+            blk->cur.insert(blk->cur.end(), g.begin(), g.begin() + HD);
+            blk->states.resize((size_t) blk->K * blk->SV);
+            blk->toks.resize(blk->K);
+            blk->calls = blk->corrected = 0;
+            blk->ms = 0;
+            blk->pending = false;
+            if (T) request(*blk, E, T);
+        }
         float z[HD], l[NOUT], e[NTOK];
         uint32_t n = 0, step = 0, run = 0;
         while (step < T) {
-            const float * er = E + (size_t) step * HD, * gr = g.data() + (size_t) n * HD;
+            const float * er = E + (size_t) step * HD, * gr = blk ? blk->cur.data() + SD : g.data() + (size_t) n * HD;
             for (uint32_t k = 0; k < HD; ++k) z[k] = std::max(er[k] + gr[k], 0.f);
             memcpy(l, rs.jb.data(), sizeof l);
             cblas_sgemv(CblasRowMajor, CblasNoTrans, NOUT, HD, 1.f, rs.jw.data(), HD, z, 1, 1.f, l, 1);
@@ -87,7 +111,9 @@ struct TdtCpu {
                 memcpy(row + 4, &margin, 4);
                 row[5] = ru;
             }
-            advance(rs, n++, tok);
+            if (blk) advance_block(rs, *blk, E + (size_t) step * HD, T - step, tok);
+            else advance(rs, n, tok);
+            ++n;
             step += d;
             if (d != 0) run = 0;
             else if (++run >= max_symbols) { ++step; run = 0; }
@@ -96,6 +122,34 @@ struct TdtCpu {
     }
 
 private:
+    static void request(TdtBlocks & b, const float * E, uint32_t n) {
+        const auto t = std::chrono::steady_clock::now();
+        b.pending = b.propose(E, n, b.cur.data(), b.states.data(), b.toks.data());
+        b.k = 0;
+        ++b.calls;
+        b.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    }
+
+    // Move the block state past `tok`, chosen at E's first frame: take the matching proposal, else step here exactly.
+    template <class R> void advance_block(R & rs, TdtBlocks & b, const float * E, uint32_t n, uint32_t tok) {
+        auto skip = [&] { while (b.pending && b.k < b.K && b.toks[b.k] == -1) ++b.k; };
+        skip();
+        if (!b.pending || b.k == b.K) { request(b, E, n); skip(); }
+        if (b.pending && b.k < b.K && b.toks[b.k] == (int32_t) tok) {
+            const float * s = b.states.data() + (size_t) b.k++ * b.SV;
+            std::copy(s, s + b.SV, b.cur.begin());
+            ++reused;
+            return;
+        }
+        std::vector<float> o(R::SD);
+        rs.step_batch(1, b.cur.data(), &tok, o.data());
+        rs.pred_batch(1, o.data(), b.cur.data() + R::SD);
+        std::copy(o.begin(), o.end(), b.cur.begin());
+        b.pending = false;
+        ++b.corrected;
+        ++steps;
+    }
+
     // Make state and pred row n + 1 follow token `tok`, reusing the cached path while it matches.
     template <class R> void advance(R & rs, uint32_t n, uint32_t tok) {
         constexpr uint32_t HD = R::HD, SD = R::SD;

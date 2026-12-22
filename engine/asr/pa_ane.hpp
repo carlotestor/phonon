@@ -32,6 +32,7 @@
 namespace pa_ane {
 
 class AneEncoder {
+    friend class AneDecoder;  // shares the compile-cache naming, array and compute-plan helpers
 public:
     bool enabled() const { return enabled_; }
     bool verbose() const { return verbose_; }
