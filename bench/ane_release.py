@@ -117,7 +117,7 @@ def pick_graph(model: str, detok, caches: Caches) -> tuple[str, str] | None:
     say(f"\n1. Accuracy and encoder time by Neural Engine graph: {len(clips)} spoken clips, {total} words")
     ref, best, best_key = None, None, None
     for g in (None, *(GRAPHS[1:2] if SMOKE else GRAPHS)):
-        h = ar.Helper(model, None if g else "gpu", **(ane_env(g) if g else {"PA_ANE": "0"}))
+        h = ar.Helper(model, None if g else "gpu", PA_VERBOSE="1", **(ane_env(g) if g else {"PA_ANE": "0"}))
         h.op(ar.PREWARM)
         for _ in range(3):
             h.run(clips[0][1])
@@ -129,7 +129,12 @@ def pick_graph(model: str, detok, caches: Caches) -> tuple[str, str] | None:
             time.sleep(GAP)
             h.run(x)
             idle.append(h.enc)
+        off = sum(w.startswith("GPU") for w in h.ran_on()) if g else 0
         h.close()
+        caches.clean()
+        if off:
+            say(f"  {label(g):18s} skipped: {off} passes fell back to the GPU")
+            continue
         texts = [detok(t) for t in toks]
         err = sum(edits(words(t), words(y)) for (t, _), y in zip(clips, texts))
         name = label(g) if g else "GPU (today)"
@@ -143,8 +148,7 @@ def pick_graph(model: str, detok, caches: Caches) -> tuple[str, str] | None:
             key = (err, statistics.median(idle))
             if best_key is None or key < best_key:
                 best, best_key = g, key
-        caches.clean()
-    say(f"  chosen: {label(best)}")
+    say(f"  chosen: {label(best) if best else 'none, so the Neural Engine is left out below'}")
     return best
 
 
@@ -169,7 +173,7 @@ def main() -> None:
     x = read_wav(ar.ROOT / "assets/startup.wav") if SMOKE else ar.speech()
     while len(x) < (3 if SMOKE else 21) * 16000:
         x = x + x
-    ane = ane_env(g, PA_ANE_MIN_FRAMES="0" if SMOKE else str(MIN_FRAMES))
+    ane = ane_env(g or GRAPHS[0], PA_ANE_MIN_FRAMES="0" if SMOKE else str(MIN_FRAMES))
     today = ("today: GPU encoder, GPU decoder", "gpu", {"PA_ANE": "0"})
     cached = ("GPU encoder, cached CPU decoder", None, {"PA_ANE": "0"})
     both = ("ANE encoder, cached CPU decoder", None, ane)
@@ -180,18 +184,22 @@ def main() -> None:
     def replay(sec: int, modes, reps: int) -> None:
         clip, base, text = x[: sec * 16000], None, None
         for name, dec, env in modes:
-            h = ar.Helper(model, dec, **env)
+            if env["PA_ANE"] == "1" and not g:
+                continue
+            h = ar.Helper(model, dec, PA_VERBOSE="1", **env)
             ar.dictate(h, clip[: min(sec, 3) * 16000])
-            got, enc = [], []
+            got, enc, ran = [], [], []
             for _ in range(reps):
                 got.append(ar.dictate(h, clip))
                 enc.append(h.enc)
+                ran += h.ran_on()[-1:]
             h.close()
             ms, final = statistics.median(r[0] for r in got), detok(got[0][2][-1])
             base, text = base or ms, text or final
             same = "same text" if words(final) == words(text) else f"TEXT DIFFERS: {final}"
             say(f"  {sec:3d} s  {name:33s} {ms:7.2f} ms ({100 * (ms / base - 1):+4.0f}%)  worst {max(r[0] for r in got):7.2f}   "
-                f"encoder {statistics.median(enc):6.2f}  decode {statistics.median(r[1] for r in got):5.2f}   {same}")
+                f"encoder {statistics.median(enc):6.2f}  decode {statistics.median(r[1] for r in got):5.2f}   "
+                f"ran on {', '.join(sorted(set(ran)))}   {same}")
 
     say(f"\n2. Last pass after the key is released, median of {REPS} dictations in real time")
     for sec, modes in plan:

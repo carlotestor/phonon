@@ -10,6 +10,7 @@ import argparse
 import array
 import glob
 import os
+import re
 import statistics
 import struct
 import subprocess
@@ -56,8 +57,9 @@ class Helper:
         env.update(extra)
         if decode:
             env["PA_DECODE"] = decode
+        self.log = tempfile.TemporaryFile("w+")
         self.p = subprocess.Popen([PA, model, "serve", "8200"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL)
+                                  stderr=self.log)
 
     def read(self, n: int) -> bytes:
         b = self.p.stdout.read(n)
@@ -84,6 +86,12 @@ class Helper:
         self.enc, dec, _wall = struct.unpack("<3f", self.read(12))
         self.read(16 * struct.unpack("<I", self.read(4))[0] + 8)
         return (time.perf_counter() - t) * 1e3, dec, list(rows[::6])
+
+    def ran_on(self) -> list[str]:
+        """Encoder and decoder of every pass so far, as ANE+CPU (needs PA_VERBOSE=1)."""
+        self.log.seek(0)
+        got = re.findall(r"T \d+, (ANE|GPU) encode [\d.]+ ms, (CPU )?decode", self.log.read())
+        return [f"{e}+{'CPU' if c else 'GPU'}" for e, c in got]
 
     def close(self) -> None:
         self.p.stdin.write(struct.pack("<I", 0))
