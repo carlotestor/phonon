@@ -73,6 +73,8 @@ public:
             weight_mode_ = WeightMode::Int8;
         }
         opts_ = GraphOpts::parse(getenv("PA_ANE_X"));
+        min_frames_ = auto_ ? kAutoMinFrames : 0u;
+        if (const char * mf = getenv("PA_ANE_MIN_FRAMES")) min_frames_ = (uint32_t) std::max(0, atoi(mf));
         if (opts_.w4 && (weight_mode_ != WeightMode::A8W8 || macos_major_ < 15)) {
             fprintf(stderr, "pa ane: int4 weights need a8w8 and macOS 15; using int8\n");
             opts_ = GraphOpts();
@@ -159,7 +161,7 @@ public:
     // Non-blocking check: returns true only when a bucket covering Tv is already compiled on disk.
     // While first-launch compilation is still in progress, pa.mm stays on Metal with zero stall.
     bool can_run(uint32_t Tv) const {
-        if (!enabled_ || Tv == 0 || (auto_ && Tv < kAutoMinFrames)) return false;
+        if (!enabled_ || Tv == 0 || Tv < min_frames_) return false;
         std::lock_guard<std::mutex> lk(mu_);
         const int idx = pick_bucket_locked(Tv);
         return idx >= 0 && buckets_[(size_t) idx].compiled && !buckets_[(size_t) idx].failed;
@@ -796,6 +798,7 @@ private:
     EncoderConfig cfg_;
     bool enabled_ = false;
     bool auto_ = false;
+    uint32_t min_frames_ = 0;  // shorter windows stay on Metal
     bool verbose_ = false;
     WeightMode weight_mode_ = WeightMode::Fp16;
     GraphOpts opts_;

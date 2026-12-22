@@ -1273,7 +1273,7 @@ int main(int argc, char ** argv) {
         pa_ane::AneEncoder ane;
         ane.init(wpath, wptr, wsize, wptr_file_backed, woff, serve ? cT : Tv, serve, barg, has_metal_only_flags);
         bool last_enc_ane = false;
-        // PA_DECODE: cpu or gpu for every window; by default the CPU decodes what the Neural Engine encoded.
+        // PA_DECODE=cpu or gpu forces a decoder; by default the CPU takes the windows its cached states mostly cover.
         const std::string dec_env = getenv("PA_DECODE") ? getenv("PA_DECODE") : "";
         Rescorer rs;
         TdtCpu tdt_cpu;
@@ -1334,18 +1334,17 @@ int main(int argc, char ** argv) {
             }
             return true;
         };
-        // The CPU decoder has no dictionary boosting or debug records; those windows stay on the GPU.
-        auto use_cpu_decode = [&](bool enc_ane) {
-            return dec_on && TD.trie == ~0u && dbg_step == ~0u && dec_env != "gpu" && (enc_ane || dec_env == "cpu");
-        };
-        auto run_decode_cpu = [&](double & g2) {
+        // False when it needed more new states than the GPU's decode is worth; the GPU then decodes the window.
+        auto run_decode_cpu = [&](double & g2) -> bool {
             const double t = now();
             rs.init((const _Float16 *) wptr, W);
-            tdt_cpu.decode(rs, A + aE, Tv, maxout, TD.max_symbols, U + aOut);
-            U[aSpans] = U[aSpans + 1 + 4 * TD.maxspans] = U[aSpans + 2 + 4 * TD.maxspans] = 0;
+            last_dec_cpu = tdt_cpu.decode(rs, A + aE, Tv, maxout, TD.max_symbols, dec_env == "cpu" ? ~0u : TdtCpu::budget(Tv), U + aOut);
+            if (last_dec_cpu) U[aSpans] = U[aSpans + 1 + 4 * TD.maxspans] = U[aSpans + 2 + 4 * TD.maxspans] = 0;
             g2 = (now() - t) * 1e3;
-            last_dec_cpu = true;
+            return last_dec_cpu;
         };
+        // PA_ANE_PING=1: after a window Metal encoded, run the Neural Engine once so it is awake for the release window.
+        const bool ane_ping = getenv("PA_ANE_PING") && atoi(getenv("PA_ANE_PING"));
         auto run_pass = [&](double & g1, double & g2, double & wall, double & cpu) -> bool {
             last_dec_cpu = false;
             TD.T = Tv;
@@ -1363,6 +1362,10 @@ int main(int argc, char ** argv) {
             CT->joint_args[0] = TDT_NSL;
             CT->joint_args[1] = CT->nf;
             const double t0 = now();
+            // The encoder overwrites the audio, so choose the decoder first. Boosting and debug records need the GPU's.
+            tdt_cpu.begin(gpu_mel ? A + aWav : nullptr, nwav);
+            const bool try_cpu = dec_on && TD.trie == ~0u && dbg_step == ~0u && dec_env != "gpu" &&
+                                 (dec_env == "cpu" || tdt_cpu.worthwhile(rs, Tv));
             last_enc_ane = false;
             if (ane.can_run(Tv) && (!gpu_mel || have_fb)) {
                 const double tmel0 = now();
@@ -1371,8 +1374,8 @@ int main(int argc, char ** argv) {
                 double ane_ms = 0, pack_ms = 0;
                 if (ane.run(A + aMel, Tm, Tv, A + aE, !serve ? (A + aX) : nullptr, ane_ms, pack_ms)) {
                     last_enc_ane = true;
-                    if (use_cpu_decode(true)) run_decode_cpu(g2);
-                    else if (!run_decode_chunks(g2)) return false;
+                    if (!(try_cpu && run_decode_cpu(g2)) && !run_decode_chunks(g2)) return false;
+                    if (dec_on) tdt_cpu.note(U + aOut, maxout);
                     g1 = ane_ms;
                     wall = (now() - t0) * 1e3;
                     cpu = mel_ms + pack_ms;
@@ -1385,12 +1388,17 @@ int main(int argc, char ** argv) {
             [e endEncoding];
             const double t1 = now();
             [cb commit];
-            const bool on_cpu = use_cpu_decode(false);
-            if (!on_cpu && !run_decode_chunks(g2)) return false;
+            g2 = 0;
+            bool decoded = false;
+            if (try_cpu) {
+                [cb waitUntilCompleted];
+                decoded = cb.status == MTLCommandBufferStatusCompleted && run_decode_cpu(g2);
+            }
+            if (!decoded && !run_decode_chunks(g2)) return false;
             [cb waitUntilCompleted];
-            if (on_cpu && cb.status != MTLCommandBufferStatusError) run_decode_cpu(g2);
             const double t2 = now();
             if (cb.status == MTLCommandBufferStatusError) { fprintf(stderr, "GPU error: %s\n", cb.error.localizedDescription.UTF8String); return false; }
+            if (dec_on) tdt_cpu.note(U + aOut, maxout);
             g1 = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
             wall = (t2 - t0) * 1e3;
             cpu = (t1 - t0) * 1e3;
@@ -1473,12 +1481,12 @@ int main(int argc, char ** argv) {
                     } else if (n == 0xFFFFFFFCu) {
                         const bool ok = ensure_abuf();
                         const bool ane_prewarmed = ok && ane.prewarm_async();
-                        if (ok && dec_on && dec_env != "gpu" && (ane.enabled() || dec_env == "cpu")) rs.init((const _Float16 *) wptr, W);
                         if (ok && !ane_prewarmed && wptr && wsize > 0) madvise(wptr, wsize, MADV_WILLNEED);
                         const uint32_t st = ok ? 0u : 1u;
                         fwrite(&st, 4, 1, stdout);
                         fflush(stdout);
                         if (!ok) keep_going = false;
+                        else if (dec_on && TD.trie == ~0u && dec_env != "gpu") rs.init((const _Float16 *) wptr, W);
                     } else if (!ensure_abuf()) {
                         keep_going = false;
                     } else if (n == 0xFFFFFFFEu) {
@@ -1576,7 +1584,9 @@ int main(int argc, char ** argv) {
                             uint32_t cnt = ~0u;
                             if (ok && set_window(frames) && run_pass(g1, g2, wall, cpu)) cnt = std::min(U[aOut], maxout);
                             eTv = cnt != ~0u ? Tv : 0;
-                            if (getenv("PA_VERBOSE")) fprintf(stderr, "pa serve: T %u, decode %u of %d slots in %d chunks, %.3f ms\n", Tv, CT->slots, last_slots, last_chunks, g2);
+                            if (getenv("PA_VERBOSE") && last_dec_cpu)
+                                fprintf(stderr, "pa serve: T %u, %s encode %.3f ms, CPU decode, %u LSTM steps, %u reused, %.3f ms\n", Tv, last_enc_ane ? "ANE" : "GPU", g1, tdt_cpu.steps, tdt_cpu.reused, g2);
+                            else if (getenv("PA_VERBOSE")) fprintf(stderr, "pa serve: T %u, %s encode %.3f ms, decode %u of %d slots in %d chunks, %.3f ms\n", Tv, last_enc_ane ? "ANE" : "GPU", g1, CT->slots, last_slots, last_chunks, g2);
                             const uint32_t hdr = cnt == ~0u ? ~0u : (cnt | PA_HDR_V2_FLAG);
                             fwrite(&hdr, 4, 1, stdout);
                             if (cnt != ~0u) fwrite(U + aOut + 1, 4, (size_t) TDT_OUT_STRIDE * cnt, stdout);
@@ -1589,6 +1599,11 @@ int main(int argc, char ** argv) {
                             const uint32_t fr[2] = { cnt != ~0u ? U[aSpans + 1 + 4 * TD.maxspans] : 0, cnt != ~0u ? U[aSpans + 2 + 4 * TD.maxspans] : 0 };
                             fwrite(fr, 4, 2, stdout);
                             fflush(stdout);
+                            if (cnt != ~0u && dec_on && tdt_cpu.same && TD.trie == ~0u && dec_env != "gpu") {
+                                rs.init((const _Float16 *) wptr, W);
+                                tdt_cpu.catch_up(rs);
+                            }
+                            if (ane_ping && cnt != ~0u && !last_enc_ane) ane.prewarm_async();
                         }
                     }
                 }
@@ -1601,10 +1616,10 @@ int main(int argc, char ** argv) {
         double best_gpu = 1e9, best_dec = 1e9, best_wall = 1e9, enc_cpu = 0;
         const bool cold_decode = !getenv("PA_DECODE_WARM");  // repetitions of one clip would otherwise reuse every state
         for (int r = 0; r < reps; ++r) {
+            if (cold_decode) { rs.ctoks.clear(); rs.cst.clear(); tdt_cpu.clear(); }
             if (!gpu_mel && barg) memset(A + aMel, 0, (size_t) cTmb * F0 * 4);
             memcpy(A + (gpu_mel ? aWav : aMel), mel.data(), mel.size() * 4);
             double g1, g2, wall, cpu;
-            if (cold_decode) { rs.ctoks.clear(); rs.cst.clear(); tdt_cpu.clear(); }
             if (!run_pass(g1, g2, wall, cpu)) return 1;
             if (r > 0 || reps == 1) {
                 best_gpu = std::min(best_gpu, g1);
