@@ -17,7 +17,7 @@ struct DecoderConfig {
     uint32_t SV() const { return 5 * HD; }  // state vector: h0 c0 h1 c1, then the pred row
 };
 
-// One step of the `tokens` output as a token id, -1 (emitted nothing) or -2 (unusable, as is every step after it).
+// One step of the `tok_out` output as a token id, -1 (emitted nothing) or -2 (unusable, as is every step after it).
 inline int32_t tdt_block_token(float id, float cnt, uint32_t ntok, bool & bad) {
     if (!bad && cnt == 0.f) return -1;
     if (!bad && cnt == 1.f && id >= 1.f && id <= (float) ntok && id == floorf(id)) return (int32_t) id - 1;
@@ -25,8 +25,8 @@ inline int32_t tdt_block_token(float id, float cnt, uint32_t ntok, bool & bad) {
     return -2;
 }
 
-// Inputs: enc [1,HD,1,F] (joint.enc output, frame 0 = current step), state [1,5*HD,1,1].
-// Outputs: states [1,5*HD,1,K] after each step, tokens [1,2,1,K]: id + 1 (0 when the
+// Inputs: enc [1,HD,1,F] (joint.enc output, frame 0 = current step), lstm_in [1,5*HD,1,1].
+// Outputs: lstm_out [1,5*HD,1,K] after each step, tok_out [1,2,1,K]: id + 1 (0 when the
 // step emitted nothing) and how many tokens it picked; a count other than 0 or 1 is an FP16 tie, invalid from there on.
 inline bool build_decoder_mlpackage(const std::string & pkg_dir, const uint16_t * wptr,
                                     const std::map<std::string, uint32_t> & woff, const DecoderConfig & c) {
@@ -109,7 +109,7 @@ inline bool build_decoder_mlpackage(const std::string & pkg_dir, const uint16_t 
         h = mb.op_binary("mul", mb.op_unary("sigmoid", g[3], hd), mb.op_unary("tanh", cn, hd), hd);
     };
 
-    std::string s = "state";
+    std::string s = "lstm_in";
     std::vector<std::string> states, toks;
     const S sv = { 1, c.SV(), 1, 1 };
     for (uint32_t k = 0; k < c.K; ++k) {
@@ -143,11 +143,11 @@ inline bool build_decoder_mlpackage(const std::string & pkg_dir, const uint16_t 
         s = mb.op_binary("add", mb.op_binary("mul", n, live, sv), mb.op_binary("mul", s, stay, sv), sv);
         states.push_back(s);
     }
-    mb.op_concat(states, 3, { 1, c.SV(), 1, c.K }, "states");
-    mb.op_concat(toks, 3, { 1, 2, 1, c.K }, "tokens");
+    mb.op_concat(states, 3, { 1, c.SV(), 1, c.K }, "lstm_out");
+    mb.op_concat(toks, 3, { 1, 2, 1, c.K }, "tok_out");
     if (!blobs.close() || !mb.ok()) return false;
-    return write_mlpackage(pkg_dir, mb.finish({ { "enc", { 1, HD, 1, F } }, { "state", sv } },
-                                              { { "states", { 1, c.SV(), 1, c.K } }, { "tokens", { 1, 2, 1, c.K } } }, c.w4));
+    return write_mlpackage(pkg_dir, mb.finish({ { "enc", { 1, HD, 1, F } }, { "lstm_in", sv } },
+                                              { { "lstm_out", { 1, c.SV(), 1, c.K } }, { "tok_out", { 1, 2, 1, c.K } } }, c.w4));
 }
 
 }  // namespace pa_ane

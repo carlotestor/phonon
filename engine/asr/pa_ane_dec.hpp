@@ -68,7 +68,7 @@ public:
                 model_ = nil;
                 return false;
             }
-            MLMultiArray * S = [out featureValueForName:@"states"].multiArrayValue, * T = [out featureValueForName:@"tokens"].multiArrayValue;
+            MLMultiArray * S = [out featureValueForName:@"lstm_out"].multiArrayValue, * T = [out featureValueForName:@"tok_out"].multiArrayValue;
             if (S.dataType != MLMultiArrayDataTypeFloat16 || T.dataType != MLMultiArrayDataTypeFloat16) { model_ = nil; return false; }
             [T getBytesWithHandler:^(const void * ptr, NSInteger) {
                 const size_t cs = T.strides[1].unsignedLongValue, ks = T.strides[3].unsignedLongValue;
@@ -124,9 +124,9 @@ private:
         state_ = AneEncoder::make_array_f16(@[ @1, @(SV), @1, @1 ]);
         MLMultiArray * so = AneEncoder::make_surface_f16(@[ @1, @(SV), @1, @(cfg_.K) ], cfg_.K, SV);
         if (!enc_ || !state_ || !so) return false;
-        in_ = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{ @"enc" : enc_, @"state" : state_ } error:&err];
+        in_ = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{ @"enc" : enc_, @"lstm_in" : state_ } error:&err];
         opts_ = [MLPredictionOptions new];
-        opts_.outputBackings = @{ @"states" : so };
+        opts_.outputBackings = @{ @"lstm_out" : so };
         if (in_) model_ = m;
         return in_ != nil;
     }
