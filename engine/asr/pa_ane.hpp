@@ -72,9 +72,15 @@ public:
             fprintf(stderr, "pa ane: no int8 activation scales for these weights; using int8 weights only\n");
             weight_mode_ = WeightMode::Int8;
         }
+        opts_ = GraphOpts::parse(getenv("PA_ANE_X"));
+        if (opts_.w4 && (weight_mode_ != WeightMode::A8W8 || macos_major_ < 15)) {
+            fprintf(stderr, "pa ane: int4 weights need a8w8 and macOS 15; using int8\n");
+            opts_ = GraphOpts();
+        }
         use_ios18_ = is_lut_mode(weight_mode_) && macos_major_ >= 15 && lut_group_ > 0;
         include_encoder_out_ = !serve_mode;
         mode_label_ = weight_mode_name(weight_mode_);
+        mode_label_ += opts_.tag;
         if (use_ios18_) mode_label_ += "g" + std::to_string(lut_group_);
 
         const bool sync_init = !serve_mode || parse_bool_env(getenv("PA_ANE_SYNC"), false);
@@ -115,7 +121,7 @@ public:
             Bucket b;
             b.Tb = tb;
             b.cache_path = cache_model_name(wpath_, weight_mode_, lut_group_, use_ios18_, include_encoder_out_,
-                                            tb, weight_fp_, os_ver_);
+                                            tb, weight_fp_, os_ver_, opts_.tag);
             b.compiled = is_valid_mlmodelc(b.cache_path);
             if (!b.compiled) {
                 const std::string fb = fallback_cache_path(tb);
@@ -399,7 +405,7 @@ private:
         const std::string base = (slash == std::string::npos) ? wpath_ : wpath_.substr(slash + 1);
         const std::string dir = std::string(tmp.UTF8String);
         return cache_model_name(dir + "/" + base, weight_mode_, lut_group_, use_ios18_, include_encoder_out_,
-                                Tb, weight_fp_, os_ver_);
+                                Tb, weight_fp_, os_ver_, opts_.tag);
     }
 
     int pick_bucket_locked(uint32_t Tv) const {
@@ -622,7 +628,7 @@ private:
             const std::string uniq = std::to_string((long) getpid()) + "." + std::to_string((unsigned) arc4random());
             std::string pkg_dir = cache_dir + "/.pa-ane-pkg." + uniq + ".mlpackage";
             if (!build_parakeet_mlpackage(pkg_dir, (const uint16_t *) wptr_, woff_, Tb, weight_mode_,
-                                          include_encoder_out_, lut_group_, use_ios18_, cfg_, &stop_, kA8Scales)) {
+                                          include_encoder_out_, lut_group_, use_ios18_, cfg_, &stop_, kA8Scales, opts_)) {
                 [fm removeItemAtPath:[NSString stringWithUTF8String:pkg_dir.c_str()] error:nil];
                 if (stop_.load(std::memory_order_relaxed)) return false;
                 // Retry in writable temporary cache if the model weights directory is read-only.
@@ -631,7 +637,7 @@ private:
                 if (!mkdir_p(cache_dir)) return false;
                 pkg_dir = cache_dir + "/.pa-ane-pkg." + uniq + ".mlpackage";
                 if (!build_parakeet_mlpackage(pkg_dir, (const uint16_t *) wptr_, woff_, Tb, weight_mode_,
-                                              include_encoder_out_, lut_group_, use_ios18_, cfg_, &stop_, kA8Scales)) {
+                                              include_encoder_out_, lut_group_, use_ios18_, cfg_, &stop_, kA8Scales, opts_)) {
                     [fm removeItemAtPath:[NSString stringWithUTF8String:pkg_dir.c_str()] error:nil];
                     return false;
                 }
@@ -792,6 +798,7 @@ private:
     bool auto_ = false;
     bool verbose_ = false;
     WeightMode weight_mode_ = WeightMode::Fp16;
+    GraphOpts opts_;
     uint32_t lut_group_ = 64;
     int macos_major_ = 14;
     bool use_ios18_ = false;
