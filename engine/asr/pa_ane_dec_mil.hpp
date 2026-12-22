@@ -73,7 +73,8 @@ inline bool build_decoder_mlpackage(const std::string & pkg_dir, const uint16_t 
     const std::string w_p = wt(pw, HD, HD);
     mb.w4 = false;
     const std::string w_j = wt(jw, NOUT, HD);
-    const std::string c_b1 = mb.c_blob_f16(b1, { G4 }), c_pb = mb.c_blob_f16(pb, { HD }), c_jb = mb.c_blob_f16(jb, { NOUT });
+    // Biases of the one-column convs are separate adds: Core ML's CPU backend fails on such a conv with a bias.
+    const std::string c_b1 = mb.c_blob_f16(b1, { 1, G4, 1, 1 }), c_pb = mb.c_blob_f16(pb, { 1, HD, 1, 1 }), c_jb = mb.c_blob_f16(jb, { NOUT });
 
     // Frame shifts as one [1, ND, 1, ND] conv: a blank advances max(d, 1) frames, a token d.
     std::vector<uint16_t> sb((size_t) ND * ND, 0u), st(sb), ids((size_t) 2 * V, f32_to_f16(1.f));
@@ -137,8 +138,9 @@ inline bool build_decoder_mlpackage(const std::string & pkg_dir, const uint16_t 
 
         std::string h0, c0, h1, cc1;
         cell(mb.op_binary("add", mb.op_conv1x1(y, w_x0, "", g4), mb.op_conv1x1(v[0], w_h0, "", g4), g4), v[1], h0, c0);
-        cell(mb.op_binary("add", mb.op_conv1x1(h0, w_x1, c_b1, g4), mb.op_conv1x1(v[2], w_h1, "", g4), g4), v[3], h1, cc1);
-        const std::string n = mb.op_concat({ h0, c0, h1, cc1, mb.op_conv1x1(h1, w_p, c_pb, hd) }, 1, sv);
+        const std::string gx = mb.op_binary("add", mb.op_conv1x1(h0, w_x1, "", g4), c_b1, g4);
+        cell(mb.op_binary("add", gx, mb.op_conv1x1(v[2], w_h1, "", g4), g4), v[3], h1, cc1);
+        const std::string n = mb.op_concat({ h0, c0, h1, cc1, mb.op_binary("add", mb.op_conv1x1(h1, w_p, "", hd), c_pb, hd) }, 1, sv);
         const std::string stay = mb.op_binary("sub", c1, live, one);
         s = mb.op_binary("add", mb.op_binary("mul", n, live, sv), mb.op_binary("mul", s, stay, sv), sv);
         states.push_back(s);
