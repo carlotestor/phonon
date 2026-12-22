@@ -19,7 +19,7 @@ public:
     const std::string & label() const { return label_; }
 
     bool init(const std::string & wpath, const void * wptr, size_t wsize, const std::map<std::string, uint32_t> & woff) {
-        char ks[64] = "64+128", mode[16] = "fp16", shift[16] = "conv";
+        char ks[64] = "32+64+96+128", mode[16] = "fp16", shift[16] = "conv";
         if (const char * e = getenv("PA_ANE_DEC")) {
             if (sscanf(e, "%63[0-9+],%u,%u,%15[a-z0-9],%15[a-z],%u", ks, &cfg_.iters, &cfg_.levels, mode, shift, &rank_) != 6 || rank_ < 8 || rank_ > 256) {
                 fprintf(stderr, "pa ane: PA_ANE_DEC wants K[+K..],iterations,levels,fp16|int8,conv|slice,rank\n");
@@ -69,9 +69,9 @@ public:
     }
 
     // TdtDrafted::solve
-    bool solve(uint32_t n, const uint32_t * tok, const float * root, const float * guess, float * rows, float * step) {
+    bool solve(uint32_t n, const uint32_t * tok, const float * root, const float * guess, const int32_t * from, float * rows, float * step) {
         __block bool ok = false;
-        dispatch_sync(queue_, ^{ ok = solve_now(n, tok, root, guess, rows, step); });
+        dispatch_sync(queue_, ^{ ok = solve_now(n, tok, root, guess, from, rows, step); });
         return ok;
     }
 
@@ -105,6 +105,7 @@ private:
         for (uint32_t r = 0; r < rows; r += 4) {
             const A * p[4];
             for (uint32_t i = 0; i < 4; ++i) p[i] = r + i < rows ? src(r + i) : nullptr;
+            if (!p[0] && !p[1] && !p[2] && !p[3]) continue;
             for (uint32_t c = 0; c < cols; c += 4) {
                 float32x4_t v[4];
                 for (uint32_t i = 0; i < 4; ++i) v[i] = load4(p[i] ? p[i] + c : zero);
@@ -117,7 +118,7 @@ private:
         }
     }
 
-    bool solve_now(uint32_t n, const uint32_t * tok, const float * root, const float * guess, float * rows, float * step) {
+    bool solve_now(uint32_t n, const uint32_t * tok, const float * root, const float * guess, const int32_t * from, float * rows, float * step) {
         @autoreleasepool {
             last_ = 0;
             while (last_ + 1 < nets_.size() && nets_[last_]->K < n) ++last_;
@@ -128,7 +129,16 @@ private:
                 transpose<uint16_t>([&](uint32_t k) { return emb_ + (size_t) tok[k] * HD; }, n, HD, (uint16_t *) ptr, st[1].unsignedLongValue);
             }];
             [t.guess getMutableBytesWithHandler:^(void * ptr, NSInteger, NSArray<NSNumber *> * st) {
-                transpose<float>([&](uint32_t k) { return guess + (size_t) k * SD; }, n, SD, (uint16_t *) ptr, st[1].unsignedLongValue);
+                const size_t cs = st[1].unsignedLongValue;
+                transpose<float>([&](uint32_t k) { return from[k] < 0 ? guess + (size_t) k * SD : nullptr; }, n, SD, (uint16_t *) ptr, cs);
+                for (uint32_t k = 0, e; k < n; k = e) {  // runs of columns kept from the last solve
+                    for (e = k + 1; e < n && from[k] >= 0 && from[e] == from[k] + (int32_t) (e - k); ++e) {}
+                    if (from[k] < 0) continue;
+                    [states_ getBytesWithHandler:^(const void * old, NSInteger) {
+                        const size_t os = states_.strides[1].unsignedLongValue;
+                        for (uint32_t c = 0; c < SD; ++c) memcpy((uint16_t *) ptr + c * cs + k, (const uint16_t *) old + c * os + from[k], (e - k) * 2);
+                    }];
+                }
             }];
             [t.root getMutableBytesWithHandler:^(void * ptr, NSInteger, NSArray<NSNumber *> * st) {
                 const size_t cs = st[1].unsignedLongValue;
@@ -235,7 +245,7 @@ public:
 
 private:
     DecoderConfig cfg_;
-    uint32_t rank_ = 64;
+    uint32_t rank_ = 96;
     bool wake_ = true, failed_ = false;
     std::string label_;
     const uint16_t * emb_ = nullptr;

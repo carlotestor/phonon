@@ -1289,12 +1289,16 @@ int main(int argc, char ** argv) {
             drafted.lr.init(rs, ane_dec.rank());
             fprintf(stderr, "pa ane: drafter built in %.0f ms\n", (now() - t) * 1e3);
             drafted.K = ane_dec.K();
-            drafted.solve = [&](uint32_t n, const uint32_t * k, const float * r, const float * g, float * rows, float * st) {
-                return !ane_dec.failed() && ane_dec.solve(n, k, r, g, rows, st);
+            drafted.solve = [&](uint32_t n, const uint32_t * k, const float * r, const float * g, const int32_t * from, float * rows, float * st) {
+                return !ane_dec.failed() && ane_dec.solve(n, k, r, g, from, rows, st);
             };
             drafted.state = [&](uint32_t k, float * o) { ane_dec.state(k, o); };
         }
         bool last_dec_cpu = false;
+        // PA_DEC_HOT=1: wait for the encoder by reading the drafter's weights in a loop instead of sleeping
+        const bool dec_hot = ane_dec.ready() && pa_ane::parse_bool_env(getenv("PA_DEC_HOT"), false);
+        id<MTLSharedEvent> enc_done = dec_hot ? [dev newSharedEvent] : nil;
+        uint64_t enc_tick = 0;
 
         // one pass over the window in A + aMel (set_window done): command buffer 1 = encoder + joint.enc projection,
         // then the TDT decode: command buffers of decode slots (pa.metal: five indirect dispatches each, sized by the
@@ -1401,13 +1405,20 @@ int main(int argc, char ** argv) {
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
             encode(e);
             [e endEncoding];
+            const bool on_cpu = use_cpu_decode(false), hot = on_cpu && dec_hot;
+            if (hot) [cb encodeSignalEvent:enc_done value:++enc_tick];
             const double t1 = now();
             [cb commit];
-            const bool on_cpu = use_cpu_decode(false);
             if (on_cpu) ane_dec.wake();
             if (!on_cpu && !run_decode_chunks(g2)) return false;
-            [cb waitUntilCompleted];
+            if (hot) {
+                volatile float sink = 0.f;
+                while (enc_done.signaledValue < enc_tick && cb.status < MTLCommandBufferStatusCompleted) sink = sink + drafted.lr.touch();
+            } else {
+                [cb waitUntilCompleted];
+            }
             if (on_cpu && cb.status != MTLCommandBufferStatusError) run_decode_cpu(g2);
+            [cb waitUntilCompleted];
             const double t2 = now();
             if (cb.status == MTLCommandBufferStatusError) { fprintf(stderr, "GPU error: %s\n", cb.error.localizedDescription.UTF8String); return false; }
             g1 = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
@@ -1618,6 +1629,8 @@ int main(int argc, char ** argv) {
         }
 
         double best_gpu = 1e9, best_dec = 1e9, best_wall = 1e9, enc_cpu = 0;
+        std::vector<double> decs, walls;
+        double parts[4] = {};  // the fastest drafted decode's draft, solve, check and scoring ms
         const bool cold_decode = !getenv("PA_DECODE_WARM");  // repetitions of one clip would otherwise reuse every state
         for (int r = 0; r < reps; ++r) {
             if (!gpu_mel && barg) memset(A + aMel, 0, (size_t) cTmb * F0 * 4);
@@ -1627,8 +1640,10 @@ int main(int argc, char ** argv) {
             if (!run_pass(g1, g2, wall, cpu)) return 1;
             if (r > 0 || reps == 1) {
                 best_gpu = std::min(best_gpu, g1);
-                if (dec_on) best_dec = std::min(best_dec, g2);
+                if (dec_on && g2 < best_dec) { best_dec = g2; parts[0] = drafted.ms_draft; parts[1] = drafted.ms_solve; parts[2] = drafted.ms_check; parts[3] = drafted.ms_score; }
                 best_wall = std::min(best_wall, wall);
+                decs.push_back(g2);
+                walls.push_back(wall);
                 enc_cpu = cpu;
             }
         }
@@ -1640,11 +1655,13 @@ int main(int argc, char ** argv) {
                    qv.empty() ? "" : " ", qv.c_str(), Tm, Tv, T, n_disp, wbytes_pass / 1e6, (wsize - qsrc_bytes + qbytes) / 1e6, best_gpu);
         }
         if (last_dec_cpu && ane_dec.ready()) {
-            printf(", decode ANE min %.3f ms (%s: last pass draft %.3f ms, %u calls %.3f ms, check %.3f ms; %u tokens drafted, %u exact steps, %u close)",
-                   best_dec, ane_dec.label().c_str(), drafted.ms_draft, drafted.calls, drafted.ms_solve, drafted.ms_check, drafted.drafted,
-                   drafted.steps, drafted.close);
+            printf(", decode ANE min %.3f ms (%s: draft %.3f ms, %u calls %.3f ms, check %.3f ms; %u tokens drafted, %u exact steps, %u close, scoring %.3f ms)",
+                   best_dec, ane_dec.label().c_str(), parts[0], drafted.calls, parts[1], parts[2], drafted.drafted,
+                   drafted.steps, drafted.close, parts[3]);
         } else if (last_dec_cpu) printf(", decode CPU min %.3f ms (%u LSTM steps, %u reused, %u joint frames)", best_dec, tdt_cpu.steps, tdt_cpu.reused, tdt_cpu.frames);
         else if (dec_on) printf(", decode GPU min %.3f ms (%u of %d slots, %d chunks)", best_dec, CT->slots, last_slots, last_chunks);
+        auto median = [](std::vector<double> & v) { if (v.empty()) return 0.0; std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end()); return v[v.size() / 2]; };
+        printf(", medians: decode %.3f ms, wall %.3f ms", median(decs), median(walls));
         printf(", wall min %.3f ms (encode %.3f ms)\n", best_wall, enc_cpu);
         save_npy(argv[3], A + aX, Tv, D);
         if (getenv("PA_DUMP_E")) save_npy(getenv("PA_DUMP_E"), A + aE, Tv, HDd);  // debug: the joint's encoder projection

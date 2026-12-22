@@ -70,7 +70,7 @@ def make_clips() -> dict[str, Path]:
     subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", WORK / "s.aiff", WORK / "s.wav"], check=True)
     x = read_wav(WORK / "s.wav")
     x.extend([0.0] * max(0, 240000 - len(x)))
-    for name, n in (("5.0", 80000), ("8.0", 128000), ("10.4", 166400), ("15.0", 240000)):
+    for name, n in (("3.0", 48000), ("5.0", 80000), ("8.0", 128000), ("10.4", 166400), ("15.0", 240000)):
         out[name] = WORK / f"c{name}.npy"
         save_npy(out[name], x[:n])
     return out
