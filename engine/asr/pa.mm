@@ -8,6 +8,7 @@
 #include "pa_ane.hpp"
 #include "pa_ane_dec.hpp"
 #include "pa_tdt_cpu.hpp"
+#include "pa_tdt_draft.hpp"
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -1274,17 +1275,24 @@ int main(int argc, char ** argv) {
         pa_ane::AneEncoder ane;
         ane.init(wpath, wptr, wsize, wptr_file_backed, woff, serve ? cT : Tv, serve, barg, has_metal_only_flags);
         bool last_enc_ane = false;
-        // PA_DECODE: cpu, gpu or ane (experimental block decoder) for every window; by default the CPU decodes what the Neural Engine encoded.
+        // PA_DECODE: cpu, gpu or ane (experimental: drafted, then solved on the Neural Engine) for every window; by default
+        // the CPU decodes what the Neural Engine encoded.
         const std::string dec_env = getenv("PA_DECODE") ? getenv("PA_DECODE") : "";
         Rescorer rs;
         TdtCpu tdt_cpu;
         pa_ane::AneDecoder ane_dec;
-        TdtBlocks blocks;
-        if (dec_env == "ane" && !ane_dec.init(wpath, wptr, wsize, woff)) return 1;
-        if (ane_dec.ready()) {
-            blocks.K = ane_dec.K();
-            blocks.SV = ane_dec.SV();
-            blocks.propose = [&](const float * E, uint32_t n, const float * s, float * o, int32_t * t) { return ane_dec.ready() && ane_dec.propose(E, n, s, o, t); };
+        TdtDrafted drafted;
+        if (dec_env == "ane") {
+            if (!ane_dec.init(wpath, wptr, wsize, woff)) return 1;
+            const double t = now();
+            rs.init((const _Float16 *) wptr, W);
+            drafted.lr.init(rs, ane_dec.rank());
+            fprintf(stderr, "pa ane: drafter built in %.0f ms\n", (now() - t) * 1e3);
+            drafted.K = ane_dec.K();
+            drafted.solve = [&](uint32_t n, const uint32_t * k, const float * r, const float * g, float * rows, float * st) {
+                return !ane_dec.failed() && ane_dec.solve(n, k, r, g, rows, st);
+            };
+            drafted.state = [&](uint32_t k, float * o) { ane_dec.state(k, o); };
         }
         bool last_dec_cpu = false;
 
@@ -1350,7 +1358,8 @@ int main(int argc, char ** argv) {
         auto run_decode_cpu = [&](double & g2) {
             const double t = now();
             rs.init((const _Float16 *) wptr, W);
-            tdt_cpu.decode(rs, A + aE, Tv, maxout, TD.max_symbols, U + aOut, ane_dec.ready() ? &blocks : nullptr);
+            if (ane_dec.ready()) drafted.decode(rs, A + aE, Tv, maxout, TD.max_symbols, U + aOut);
+            else tdt_cpu.decode(rs, A + aE, Tv, maxout, TD.max_symbols, U + aOut);
             U[aSpans] = U[aSpans + 1 + 4 * TD.maxspans] = U[aSpans + 2 + 4 * TD.maxspans] = 0;
             g2 = (now() - t) * 1e3;
             last_dec_cpu = true;
@@ -1395,6 +1404,7 @@ int main(int argc, char ** argv) {
             const double t1 = now();
             [cb commit];
             const bool on_cpu = use_cpu_decode(false);
+            if (on_cpu) ane_dec.wake();
             if (!on_cpu && !run_decode_chunks(g2)) return false;
             [cb waitUntilCompleted];
             if (on_cpu && cb.status != MTLCommandBufferStatusError) run_decode_cpu(g2);
@@ -1629,9 +1639,10 @@ int main(int argc, char ** argv) {
             printf("pa%s%s: mel %u -> T %u frames (bucket %u), %d dispatches, GEMM weights %.1f MB/pass (weights resident %.1f MB); encoder GPU min %.3f ms",
                    qv.empty() ? "" : " ", qv.c_str(), Tm, Tv, T, n_disp, wbytes_pass / 1e6, (wsize - qsrc_bytes + qbytes) / 1e6, best_gpu);
         }
-        if (last_dec_cpu && blocks.K) {
-            printf(", decode ANE min %.3f ms (%s: %u calls, last pass %.3f ms in calls, %u proposals used, %u corrected, %u joint frames)",
-                   best_dec, ane_dec.label().c_str(), blocks.calls, blocks.ms, tdt_cpu.reused, blocks.corrected, tdt_cpu.frames);
+        if (last_dec_cpu && ane_dec.ready()) {
+            printf(", decode ANE min %.3f ms (%s: last pass draft %.3f ms, %u calls %.3f ms, check %.3f ms; %u tokens drafted, %u exact steps, %u close)",
+                   best_dec, ane_dec.label().c_str(), drafted.ms_draft, drafted.calls, drafted.ms_solve, drafted.ms_check, drafted.drafted,
+                   drafted.steps, drafted.close);
         } else if (last_dec_cpu) printf(", decode CPU min %.3f ms (%u LSTM steps, %u reused, %u joint frames)", best_dec, tdt_cpu.steps, tdt_cpu.reused, tdt_cpu.frames);
         else if (dec_on) printf(", decode GPU min %.3f ms (%u of %d slots, %d chunks)", best_dec, CT->slots, last_slots, last_chunks);
         printf(", wall min %.3f ms (encode %.3f ms)\n", best_wall, enc_cpu);
