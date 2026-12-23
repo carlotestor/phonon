@@ -354,7 +354,7 @@ def _word_start(item) -> float:
 
 
 def select_words(words, start_f: int, end_f: int) -> list:
-    a, b = start_f * FRAME_S, end_f * FRAME_S
+    a, b = round(start_f * FRAME_S, 3), round(end_f * FRAME_S, 3)  # as word starts are rounded
     return [item for item in words if a <= _word_start(item) < b]
 
 
@@ -381,6 +381,7 @@ class StreamTranscriber:
         soft_overlap_s: float = 1.0,
         quiet_reuse_s: float = 0.0,
         quiet_skip: bool = False,
+        follows: bool = False,
     ):
         self.tw = transcribe_words
         self.vad = StreamVAD(pause_s, min_seg_s)
@@ -402,6 +403,8 @@ class StreamTranscriber:
         self.chunks = 0
         self.round_chunk = 0  # chunk count at the last round
         self.last_round = None  # (pend, f1, pieces before the round, words)
+        self.last_window = (0, 0)  # start frame and samples of the last transcribed window
+        self.follows = follows  # transcribe_words takes follows=(samples of the last window, shift)
         self.stable = ""  # transcript so far without the words the release may revise
         self.asr_calls = 0
         self.soft_cuts = 0
@@ -444,9 +447,12 @@ class StreamTranscriber:
     def frames(self) -> int:
         return (self.n + FRAME - 1) // FRAME
 
-    def _words(self, start_f: int, end_f: int):
+    def _words(self, start_f: int, end_f: int, follows=None):
         self.asr_calls += 1
         x = self.audio[start_f * FRAME : min(end_f * FRAME, self.n)]
+        if follows is not None:
+            return self.tw(x, start_f * FRAME_S, follows=follows)
+        self.last_window = (start_f, len(x))
         return self.tw(x, start_f * FRAME_S)
 
     def _speech(self, start_f: int, end_f: int) -> bool:
@@ -572,9 +578,15 @@ class StreamTranscriber:
             if t_cut - pend >= 25:
                 # Always transcribe the release window, even when the VAD hears nothing after
                 # the cut: it under-detects speech when its noise floor is at speech level.
-                rel = self._words(max(0, t_cut - self.rel_before_f), end)
+                start = max(0, t_cut - self.rel_before_f)
+                last_start, last_n = self.last_window
+                follows = None
+                if self.follows and start != last_start:
+                    follows = (last_n, (start - last_start) * FRAME)
+                rel = self._words(start, end, follows)
                 pre_sel = select_words(words, pend, t_cut)
-                rel_sel = select_words(rel, t_cut, end)
+                # A window cut into the middle of speech can come back empty: the round heard these words.
+                rel_sel = select_words(rel or words, t_cut, end)
                 self.final_words = self._committed_words(k) + pre_sel + rel_sel
                 self.final_alternatives = (
                     self._committed_alternatives(k)

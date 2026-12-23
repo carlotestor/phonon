@@ -7,6 +7,7 @@
 #include <Accelerate/Accelerate.h>
 #include "pa_tdt_cpu.hpp"
 
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -1272,7 +1273,8 @@ int main(int argc, char ** argv) {
         const std::string dec_env = getenv("PA_DECODE") ? getenv("PA_DECODE") : "";
         Rescorer rs;
         TdtCpu tdt_cpu;
-        bool last_dec_cpu = false;
+        bool last_dec_cpu = false, after_on = false;  // after_on: this window follows the last one (request 0xFFFFFFFB)
+        int64_t after_shift = 0;
         auto encode_slots = [&](id<MTLComputeCommandEncoder> e, int n) {
             [e setBytes:&TD length:sizeof TD atIndex:0];
             [e setBuffer:wbuf offset:0 atIndex:1];
@@ -1312,7 +1314,7 @@ int main(int argc, char ** argv) {
             // The encoder overwrites the audio, so choose the decoder first. Boosting and debug records need the GPU's.
             tdt_cpu.begin(gpu_mel ? A + aWav : nullptr, nwav);
             const bool try_cpu = dec_on && TD.trie == ~0u && dbg_step == ~0u && dec_env != "gpu" &&
-                                 (dec_env == "cpu" || tdt_cpu.worthwhile(rs, Tv));
+                                 (dec_env == "cpu" || after_on || tdt_cpu.worthwhile(rs, Tv));
             id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
             encode(e);
@@ -1327,7 +1329,9 @@ int main(int argc, char ** argv) {
                 if (cb.status == MTLCommandBufferStatusCompleted) {
                     const double td = now();
                     rs.init((const _Float16 *) wptr, W);
-                    last_dec_cpu = tdt_cpu.decode(rs, A + aE, Tv, maxout, TD.max_symbols, dec_env == "cpu" ? ~0u : TdtCpu::budget(Tv), U + aOut);
+                    if (after_on) last_dec_cpu = tdt_cpu.follow(rs, A + aE, Tv, maxout, TD.max_symbols, TdtCpu::budget(Tv), after_shift, U + aOut);
+                    if (!last_dec_cpu && (dec_env == "cpu" || !after_on))
+                        last_dec_cpu = tdt_cpu.decode(rs, A + aE, Tv, maxout, TD.max_symbols, dec_env == "cpu" ? ~0u : TdtCpu::budget(Tv), U + aOut);
                     if (last_dec_cpu) U[aSpans] = U[aSpans + 1 + 4 * TD.maxspans] = U[aSpans + 2 + 4 * TD.maxspans] = 0;
                     g2 = (now() - td) * 1e3;
                 }
@@ -1358,7 +1362,7 @@ int main(int argc, char ** argv) {
             [cb waitUntilCompleted];
             const double t2 = now();
             if (cb.status == MTLCommandBufferStatusError) { fprintf(stderr, "GPU error: %s\n", cb.error.localizedDescription.UTF8String); return false; }
-            if (dec_on) tdt_cpu.note(U + aOut, maxout);
+            if (dec_on) tdt_cpu.note(U + aOut, maxout, gpu_mel ? nwav : 0);
             g1 = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
             wall = (t2 - t0) * 1e3;
             cpu = (t1 - t0) * 1e3;
@@ -1402,6 +1406,8 @@ int main(int argc, char ** argv) {
             // log P(heard), log P(cand) (-inf for an invalid job, a job past the 64th, or no decoded window)
             // n = 0xFFFFFFFD: idle trim: release Rescorer heap and mark abuf volatile -> uint32 0
             // n = 0xFFFFFFFC: key-down prewarm: restore abuf non-volatile & advise OS to page in weights -> uint32 0 (ok) / 1 (err)
+            // n = 0xFFFFFFFB: the next window is a release window following the last one (stream_asr.finish): uint32 samples of
+            // the last window, int32 samples from its start to the next one's; no answer
             uint32_t eTv = 0;  // encoder frames of the last window decoded (its E at A + aE); 0: none
             bool abuf_volatile = false;
             const bool force_empty_trim = getenv("PA_TRIM_PURGE_EMPTY") && atoi(getenv("PA_TRIM_PURGE_EMPTY"));
@@ -1419,6 +1425,16 @@ int main(int argc, char ** argv) {
                     if (!trie.empty()) memcpy((uint32_t *) A + aTrie, trie.data(), trie.size() * 4);
                 }
                 return true;
+            };
+            // After an answer: prepare decoder states for the next window until its request arrives.
+            auto idle = [&] {
+                if (!dec_on || !eTv || TD.trie != ~0u || dec_env == "gpu") return;
+                const uint32_t kept = tdt_cpu.samples ? tdt_cpu.kept() : 0;
+                if (!kept && !tdt_cpu.same) return;
+                rs.init((const _Float16 *) wptr, W);
+                auto busy = [] { pollfd p = { 0, POLLIN, 0 }; return poll(&p, 1, 0) > 0; };
+                tdt_cpu.prepare(rs, kept, busy);
+                if (tdt_cpu.same && !busy()) tdt_cpu.catch_up(rs);
             };
             for (;;) {
                 uint32_t n = 0;
@@ -1444,6 +1460,13 @@ int main(int argc, char ** argv) {
                         fflush(stdout);
                         if (!ok) keep_going = false;
                         else if (dec_on && TD.trie == ~0u && dec_env != "gpu") rs.init((const _Float16 *) wptr, W);
+                    } else if (n == 0xFFFFFFFBu) {
+                        uint32_t a[2];
+                        if (fread(a, 4, 2, stdin) != 2) keep_going = false;
+                        else {
+                            after_on = a[0] && a[0] == tdt_cpu.samples;
+                            after_shift = (int32_t) a[1];
+                        }
                     } else if (!ensure_abuf()) {
                         keep_going = false;
                     } else if (n == 0xFFFFFFFEu) {
@@ -1504,6 +1527,7 @@ int main(int argc, char ** argv) {
                                 rs.t_steps = rs.t_joint = 0;
                                 fwrite(res.data(), 4, res.size(), stdout);
                                 fflush(stdout);
+                                idle();
                             }
                         }
                     } else if (n == ~0u) {
@@ -1540,6 +1564,7 @@ int main(int argc, char ** argv) {
                             double g1 = 0, g2 = 0, wall = 0, cpu = 0;
                             uint32_t cnt = ~0u;
                             if (ok && set_window(frames) && run_pass(g1, g2, wall, cpu)) cnt = std::min(U[aOut], maxout);
+                            after_on = false;
                             eTv = cnt != ~0u ? Tv : 0;
                             if (getenv("PA_VERBOSE") && last_dec_cpu)
                                 fprintf(stderr, "pa serve: T %u, CPU decode, %u LSTM steps, %u reused, %.3f ms\n", Tv, tdt_cpu.steps, tdt_cpu.reused, g2);
@@ -1556,10 +1581,7 @@ int main(int argc, char ** argv) {
                             const uint32_t fr[2] = { cnt != ~0u ? U[aSpans + 1 + 4 * TD.maxspans] : 0, cnt != ~0u ? U[aSpans + 2 + 4 * TD.maxspans] : 0 };
                             fwrite(fr, 4, 2, stdout);
                             fflush(stdout);
-                            if (cnt != ~0u && dec_on && tdt_cpu.same && TD.trie == ~0u && dec_env != "gpu") {
-                                rs.init((const _Float16 *) wptr, W);
-                                tdt_cpu.catch_up(rs);
-                            }
+                            idle();
                         }
                     }
                 }

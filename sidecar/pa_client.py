@@ -25,6 +25,7 @@ SNAP = os.path.expanduser(
     "~/.cache/huggingface/hub/models--mlx-community--parakeet-tdt-0.6b-v2/snapshots/"
     "8ae155301e23d820d82aa60d24817c900e69e487"
 )
+_PA_OP_FOLLOW = 0xFFFFFFFB
 _PA_OP_PREWARM = 0xFFFFFFFC
 _PA_OP_TRIM = 0xFFFFFFFD
 _PA_HDR_V2_FLAG = 0x40000000
@@ -476,6 +477,16 @@ class MetalParakeet:
             self._stop_proc(stuck=True)
             self.p = None
             return False
+
+    def follow_last(self, last_samples: int, shift: int) -> None:
+        """The next window is a release window starting `shift` samples after the last one, which had last_samples:
+        pa continues that window's decode at its cut instead of decoding the whole window."""
+        if self.dead or self.p is None or not self.gpu_mel or not self._proto_v2:
+            return
+        try:
+            self.p.stdin.write(struct.pack("<2Ii", _PA_OP_FOLLOW, last_samples, shift))
+        except (OSError, ValueError):  # the window's own request reports a helper that is gone
+            pass
 
     def set_terms(self, terms, entries=None):
         """Use these dictionary terms (canonical spellings) from the next window on; an empty list turns the

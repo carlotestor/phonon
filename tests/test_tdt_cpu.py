@@ -145,6 +145,48 @@ int main() {
     }
     CHECK(rounds > 1 && c.decode(a, E.data(), 100, 1016, 10, TdtCpu::budget(100), have.data()));
     CHECK(std::equal(want.begin(), want.begin() + 1 + 6 * want[0], have.begin()));
+
+    // a release window continued from the last window's state at its cut: with the same encoder frames, a full decode's rows
+    uint32_t followed = 0;
+    for (int trial = 0; trial < 300; ++trial) {
+        const uint32_t T0 = 150, T1 = 156;
+        const int64_t off = trial % 3 ? 20 : 0;  // frames from the last window's start to the release window's
+        Net n1;
+        for (uint32_t i = 0; i < Net::NOUT * Net::HD; ++i) n1.jw.push_back(4.f * rnd());
+        for (uint32_t i = 0; i < Net::NOUT; ++i) n1.jb.push_back(i == Net::BLANK ? 2.f : 0.f);
+        Net n2 = n1;
+        std::vector<float> F(T1 * Net::HD);
+        for (float & v : F) v = 2.f * rnd();
+        std::vector<uint32_t> a0(1 + 6 * 1600), full(1 + 6 * 1600), got2(1 + 6 * 1600);
+        TdtCpu f, plainer;
+        f.begin(x.data(), nx);
+        CHECK(f.decode(n1, F.data(), T0, 1600, 10, ~0u, a0.data()));
+        f.note(a0.data(), 1600, T0 * 1280);
+        const uint32_t k = f.kept();
+        for (uint32_t i = 0; i < a0[0]; ++i) CHECK((a0[3 + 6 * i] < T0 - 25) == (i < k));
+        int calls = 0;
+        f.prepare(n1, k, [&] { return ++calls == 2; });  // interrupted, then finished
+        f.prepare(n1, k, [] { return false; });
+        CHECK(plainer.decode(n2, F.data(), T1, 1600, 10, ~0u, full.data()));
+        if (!f.follow(n1, F.data() + off * Net::HD, T1 - (uint32_t) off, 1600, 10, ~0u, off * 1280, got2.data())) continue;
+        ++followed;
+        CHECK(f.steps + f.reused == full[0] && f.reused >= k);  // the kept tokens cost nothing
+        uint32_t j = 0;
+        for (uint32_t i = 0; i < full[0]; ++i) {
+            const int64_t at = (int64_t) full[3 + 6 * i] - off;
+            if (at < 0) continue;
+            const uint32_t * r = got2.data() + 1 + 6 * j++;
+            CHECK(r[0] == full[1 + 6 * i]);
+            if (i < k) CHECK(r[2] == at && r[2] < T0 - 25 - off);
+            else CHECK(r[2] == std::max<int64_t>(at, T0 - 25 - off + 1));
+        }
+        CHECK(j == got2[0]);
+        // refused: nothing kept, or too few new tokens
+        TdtCpu none;
+        CHECK(!none.follow(n1, F.data(), T1, 1600, 10, ~0u, 0, got2.data()));
+        CHECK(!f.follow(n1, F.data(), T0 - 40, 1600, 10, ~0u, 0, got2.data()));
+    }
+    CHECK(followed > 20);
     puts("ok");
 }
 """

@@ -349,7 +349,9 @@ def stream_transcriber(model, req: dict):
     sa = _stream_asr_mod()
     vocab = getattr(model, "vocabulary", None)
 
-    def transcribe_words(samples, offset_s):
+    def transcribe_words(samples, offset_s, follows=None):
+        if follows is not None and hasattr(type(model), "follow_last"):
+            model.follow_last(*follows)
         res = transcribe_samples(model, samples)
         alts = list(getattr(res, "asr_alternatives", None) or ())
         if not alts:
@@ -372,7 +374,9 @@ def stream_transcriber(model, req: dict):
             settings[key] = float(req[key])
     if req.get("round_every") is not None:
         settings["round_every"] = int(req["round_every"])
-    return sa.StreamTranscriber(transcribe_words, **settings)
+    # pa's cut is fixed at the default overlap
+    follows = settings["release_overlap_s"] == sa.SCHEME["release_overlap_s"]
+    return sa.StreamTranscriber(transcribe_words, follows=follows, **settings)
 
 
 def draft_after(segments, start_s: float) -> str:

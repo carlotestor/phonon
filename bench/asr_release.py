@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import array
 import glob
+import json
 import os
 import statistics
 import struct
@@ -21,13 +22,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PA = ROOT / "target/engine/pa"
-TRIM, PREWARM = 0xFFFFFFFD, 0xFFFFFFFC
+TRIM, PREWARM, FOLLOW = 0xFFFFFFFD, 0xFFFFFFFC, 0xFFFFFFFB
 ROUND = 6400  # a pass every 0.4 s
 SPEECH = (
     "Phonon is testing how quickly it can finish a dictation after the key is released. While you speak, it "
     "transcribes the whole recording again every four tenths of a second, so most of the work is already done by "
     "the time you let go. This clip is long enough to cover short notes, ordinary messages, and a longer paragraph "
-    "that goes past the ten second mark."
+    "that goes past the ten second mark. Past that point the last pass starts in the middle of the recording, so it "
+    "used to decode ten seconds of speech again just to keep the final two. Now it carries on from where it was."
 )
 
 
@@ -69,6 +71,9 @@ class Helper:
         self.p.stdin.flush()
         self.read(4)
 
+    def follow(self, last: int, shift: int) -> None:
+        self.p.stdin.write(struct.pack("<2Ii", FOLLOW, last, shift))
+
     def run(self, x: array.array) -> tuple[float, float, list[int]]:
         """Milliseconds seen by the caller, decode milliseconds, tokens."""
         msg = struct.pack("<I", len(x) | 0x80000000) + x.tobytes()
@@ -82,7 +87,7 @@ class Helper:
         rows = struct.unpack(f"<{6 * n}I", self.read(24 * n))
         _enc, dec, _wall = struct.unpack("<3f", self.read(12))
         self.read(16 * struct.unpack("<I", self.read(4))[0] + 8)
-        return (time.perf_counter() - t) * 1e3, dec, list(rows[::6])
+        return (time.perf_counter() - t) * 1e3, dec, [r[0] for r in zip(*[iter(rows)] * 6)]
 
     def close(self) -> None:
         self.p.stdin.write(struct.pack("<I", 0))
@@ -102,6 +107,8 @@ def dictate(h: Helper, x: array.array) -> tuple[float, float, list[list[int]]]:
     last = end - ROUND
     a = max(0, last - 10 * 16000)  # 2 s of overlap and 8 s of context before it
     time.sleep(max(0.0, start + (last + ROUND // 2) / 16000 - time.perf_counter()))
+    if a:
+        h.follow(last, a)
     ms, dec, t = h.run(x[a : last + ROUND // 2])
     return ms, dec, [*toks, t]
 
@@ -113,10 +120,13 @@ def main() -> None:
     if not PA.exists():
         sys.exit("Run ./scripts/build-engine.sh first.")
     model, x = find_model(), speech()
+    vocab = json.loads(Path(model).with_name("config.json").read_text())["joint"]["vocabulary"]
     chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], check=False, capture_output=True, text=True).stdout.strip()
     print(f"{chip}: median of {reps} dictations, last pass after the key is released")
     print(f"{'dictation':>10s} {'GPU decode':>12s} {'automatic':>12s} {'change':>8s}   decode only      text")
-    for s in (3, 5, 8, 10, 15):
+    for s in (3, 5, 8, 10, 12, 15, 20):
+        if len(x) < s * 16000:
+            break
         clip = x[: s * 16000]
         got = {}
         for mode in ("gpu", None):
@@ -128,6 +138,9 @@ def main() -> None:
         gd, cd = (statistics.median(r[1] for r in got[m]) for m in ("gpu", None))
         same = "same" if got["gpu"][0][2] == got[None][0][2] else "DIFFERS"
         print(f"{s:8d} s {g:9.2f} ms {c:9.2f} ms {100 * (c / g - 1):+7.0f}%   {gd:5.2f} -> {cd:5.2f} ms  {same}", flush=True)
+        if same != "same":
+            for name, m in (("GPU", "gpu"), ("automatic", None)):
+                print(f"{'':12s}{name}: ...{''.join(vocab[i] for i in got[m][0][2][-1]).replace(chr(0x2581), ' ')[-90:]}")
 
 
 if __name__ == "__main__":

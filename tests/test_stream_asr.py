@@ -189,3 +189,31 @@ def test_select_keeps_words_starting_in_range():
     assert select(words, 0, 25) == "a"  # frames: [0 s, 0.5 s)
     assert select(words, 25, 100) == "b c"
     assert FRAME == 320
+
+
+def _rel_stream(rel_words, follows):
+    """A 12 s round, then a release 0.2 s later whose window answers rel_words."""
+    seen = []
+    words = [{"word": f"w{i}", "start_s": round(i * 0.5, 3), "end_s": i * 0.5 + 0.4} for i in range(24)]
+
+    def asr(samples, offset_s, follows=None):
+        seen.append((len(samples), offset_s, follows))
+        return words if len(seen) == 1 else rel_words(words)
+
+    st = StreamTranscriber(asr, **SCHEME, follows=follows)
+    t = np.arange(16000 * 12 + 3200)
+    x = (0.3 * np.sin(t * 0.2) * (1 + np.sin(t * 0.002))).astype(np.float32)
+    for i in range(0, 16000 * 12, 6400):
+        st.feed(x[i : i + 6400], work=i + 6400 == 16000 * 12)
+    return st.finish(x[16000 * 12 :]), seen
+
+
+def test_release_window_tells_the_model_what_it_follows():
+    text, seen = _rel_stream(lambda w: [q for q in w if q["start_s"] >= 2.0], True)
+    assert [s[2] for s in seen] == [None, (192000, 32000)]
+    assert text.split() == [f"w{i}" for i in range(24)]  # w20 starts exactly on the cut: once
+    assert _rel_stream(lambda w: w, False)[1][1][2] is None
+
+
+def test_empty_release_window_keeps_the_rounds_words():
+    assert _rel_stream(lambda w: [], True)[0].split() == [f"w{i}" for i in range(24)]
