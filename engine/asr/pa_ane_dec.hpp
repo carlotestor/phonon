@@ -6,6 +6,7 @@
 
 #include "pa_ane.hpp"
 #include "pa_ane_dec_mil.hpp"
+#include "pa_tdt_draft.hpp"
 
 #include <memory>
 
@@ -18,7 +19,8 @@ public:
     uint32_t rank() const { return rank_; }
     const std::string & label() const { return label_; }
 
-    bool init(const std::string & wpath, const void * wptr, size_t wsize, const std::map<std::string, uint32_t> & woff) {
+    bool init(const std::string & wpath, const void * wptr, size_t wsize, const std::map<std::string, uint32_t> & woff, bool forks) {
+        cfg_.forks = forks;
         char ks[64] = "32+64+96+128", mode[16] = "fp16", shift[16] = "conv";
         if (const char * e = getenv("PA_ANE_DEC")) {
             if (sscanf(e, "%63[0-9+],%u,%u,%15[a-z0-9],%15[a-z],%u", ks, &cfg_.iters, &cfg_.levels, mode, shift, &rank_) != 6 || rank_ < 8 || rank_ > 256) {
@@ -47,7 +49,7 @@ public:
         for (uint32_t k : sizes) {
             cfg_.K = k;
             char tail[160];
-            snprintf(tail, sizeof tail, ".ane.dec2-%s-%s-k%u-i%u-l%u.%s.%016llx.%s.mlmodelc", mode, shift, k, cfg_.iters, cfg_.levels,
+            snprintf(tail, sizeof tail, ".ane.dec4%s-%s-%s-k%u-i%u-l%u.%s.%016llx.%s.mlmodelc", forks ? "f" : "", mode, shift, k, cfg_.iters, cfg_.levels,
                      kAneCacheVersion, (unsigned long long) AneEncoder::compute_weight_fp(wptr, wsize),
                      AneEncoder::macos_version_string(NSProcessInfo.processInfo.operatingSystemVersion).c_str());
             const std::string path = wpath + tail;
@@ -69,9 +71,10 @@ public:
     }
 
     // TdtDrafted::solve
-    bool solve(uint32_t n, const uint32_t * tok, const float * root, const float * guess, const int32_t * from, float * rows, float * step) {
+    bool solve(const TdtSolve & q, float * rows, float * step) {
         __block bool ok = false;
-        dispatch_sync(queue_, ^{ ok = solve_now(n, tok, root, guess, from, rows, step); });
+        const TdtSolve * p = &q;
+        dispatch_sync(queue_, ^{ ok = solve_now(*p, rows, step); });
         return ok;
     }
 
@@ -90,7 +93,7 @@ private:
     struct Net {
         uint32_t K = 0;
         MLModel * model = nil;
-        MLMultiArray * emb = nil, * guess = nil, * root = nil;
+        MLMultiArray * emb = nil, * guess = nil, * root = nil, * start = nil, * keep = nil, * link = nil;
         MLDictionaryFeatureProvider * in = nil;
         MLPredictionOptions * opts = nil;
     };
@@ -118,7 +121,10 @@ private:
         }
     }
 
-    bool solve_now(uint32_t n, const uint32_t * tok, const float * root, const float * guess, const int32_t * from, float * rows, float * step) {
+    bool solve_now(const TdtSolve & q, float * rows, float * step) {
+        const uint32_t n = q.n, * tok = q.tok;
+        const float * root = q.root, * const * guess = q.guess;
+        const int32_t * from = q.from, * parent = q.parent;
         @autoreleasepool {
             last_ = 0;
             while (last_ + 1 < nets_.size() && nets_[last_]->K < n) ++last_;
@@ -130,7 +136,7 @@ private:
             }];
             [t.guess getMutableBytesWithHandler:^(void * ptr, NSInteger, NSArray<NSNumber *> * st) {
                 const size_t cs = st[1].unsignedLongValue;
-                transpose<float>([&](uint32_t k) { return from[k] < 0 ? guess + (size_t) k * SD : nullptr; }, n, SD, (uint16_t *) ptr, cs);
+                transpose<float>([&](uint32_t k) { return from[k] < 0 ? guess[k] : nullptr; }, n, SD, (uint16_t *) ptr, cs);
                 for (uint32_t k = 0, e; k < n; k = e) {  // runs of columns kept from the last solve
                     for (e = k + 1; e < n && from[k] >= 0 && from[e] == from[k] + (int32_t) (e - k); ++e) {}
                     if (from[k] < 0) continue;
@@ -144,6 +150,20 @@ private:
                 const size_t cs = st[1].unsignedLongValue;
                 for (uint32_t c = 0; c < SD; ++c) ((_Float16 *) ptr)[c * cs] = (_Float16) root[c];
             }];
+            if (t.link) {
+                [t.start getMutableBytesWithHandler:^(void * ptr, NSInteger, NSArray<NSNumber *> *) {
+                    for (uint32_t k = 0; k < t.K; ++k) ((_Float16 *) ptr)[k] = k < n && parent[k] < 0 ? 1.f : 0.f;
+                }];
+                [t.keep getMutableBytesWithHandler:^(void * ptr, NSInteger, NSArray<NSNumber *> *) {
+                    for (uint32_t k = 0; k < t.K; ++k) ((_Float16 *) ptr)[k] = k && (k >= n || parent[k] == (int32_t) k - 1) ? 1.f : 0.f;
+                }];
+                [t.link getMutableBytesWithHandler:^(void * ptr, NSInteger size, NSArray<NSNumber *> * st) {
+                    memset(ptr, 0, (size_t) size);
+                    const size_t rs = st[2].unsignedLongValue, ks = st[3].unsignedLongValue;
+                    for (uint32_t k = 1; k < n; ++k)
+                        if (parent[k] >= 0 && parent[k] != (int32_t) k - 1) ((_Float16 *) ptr)[(size_t) parent[k] * rs + k * ks] = 1.f;
+                }];
+            }
             id<MLFeatureProvider> out = predict(t);
             if (!out) return false;
             states_ = [out featureValueForName:@"lstm_out"].multiArrayValue;
@@ -230,9 +250,19 @@ private:
         MLMultiArray * states = AneEncoder::make_surface_f16(@[ @1, @(SD), @1, @(K) ], K, SD);
         MLMultiArray * step = AneEncoder::make_surface_f16(@[ @1, @2, @1, @(K) ], K, 2);
         if (!t->emb || !t->guess || !t->root || !rows || !states || !step) return false;
-        for (MLMultiArray * a in @[ t->emb, t->guess, t->root ])
+        NSMutableDictionary * in = [@{ @"emb_in" : t->emb, @"guess_in" : t->guess, @"root_in" : t->root } mutableCopy];
+        if (cfg_.forks) {
+            t->start = AneEncoder::make_array_f16(@[ @1, @1, @1, @(K) ]);
+            t->keep = AneEncoder::make_array_f16(@[ @1, @1, @1, @(K) ]);
+            t->link = AneEncoder::make_surface_f16(@[ @1, @1, @(K), @(K) ], K, K);
+            if (!t->start || !t->keep || !t->link) return false;
+            in[@"start_in"] = t->start;
+            in[@"keep_in"] = t->keep;
+            in[@"link_in"] = t->link;
+        }
+        for (MLMultiArray * a in in.allValues)
             [a getMutableBytesWithHandler:^(void * ptr, NSInteger size, NSArray<NSNumber *> *) { memset(ptr, 0, (size_t) size); }];
-        t->in = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{ @"emb_in" : t->emb, @"guess_in" : t->guess, @"root_in" : t->root } error:&err];
+        t->in = [[MLDictionaryFeatureProvider alloc] initWithDictionary:in error:&err];
         t->opts = [MLPredictionOptions new];
         t->opts.outputBackings = @{ @"row_out" : rows, @"lstm_out" : states, @"step_out" : step };
         if (!t->in || !predict(*t)) return false;  // the first call sets the model up

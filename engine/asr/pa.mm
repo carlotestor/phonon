@@ -1283,15 +1283,23 @@ int main(int argc, char ** argv) {
         pa_ane::AneDecoder ane_dec;
         TdtDrafted drafted;
         if (dec_env == "ane") {
-            if (!ane_dec.init(wpath, wptr, wsize, woff)) return 1;
+            // PA_DEC_SEGMENTS, PA_DEC_FORKS: TdtDrafted's options; PA_DEC_OWN=1: its vector loops instead of BLAS
+            auto num = [](const char * name, uint32_t v, uint32_t most) { const char * e = getenv(name); return e ? std::min((uint32_t) strtoul(e, nullptr, 10), most) : v; };
+            drafted.segments = std::max(1u, num("PA_DEC_SEGMENTS", 1, 8));
+            drafted.forks = num("PA_DEC_FORKS", 0, 6);
+            drafted.lr.own = num("PA_DEC_OWN", 0, 1);
+            drafted.parallel = [](uint32_t n, const std::function<void(uint32_t)> & f) {
+                if (n == 1) { f(0); return; }
+                const std::function<void(uint32_t)> * p = &f;
+                dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t i) { (*p)((uint32_t) i); });
+            };
+            if (!ane_dec.init(wpath, wptr, wsize, woff, drafted.forks != 0)) return 1;
             const double t = now();
             rs.init((const _Float16 *) wptr, W);
             drafted.lr.init(rs, ane_dec.rank());
             fprintf(stderr, "pa ane: drafter built in %.0f ms\n", (now() - t) * 1e3);
             drafted.K = ane_dec.K();
-            drafted.solve = [&](uint32_t n, const uint32_t * k, const float * r, const float * g, const int32_t * from, float * rows, float * st) {
-                return !ane_dec.failed() && ane_dec.solve(n, k, r, g, from, rows, st);
-            };
+            drafted.solve = [&](const TdtSolve & q, float * rows, float * st) { return !ane_dec.failed() && ane_dec.solve(q, rows, st); };
             drafted.state = [&](uint32_t k, float * o) { ane_dec.state(k, o); };
         }
         bool last_dec_cpu = false;
@@ -1630,7 +1638,7 @@ int main(int argc, char ** argv) {
 
         double best_gpu = 1e9, best_dec = 1e9, best_wall = 1e9, enc_cpu = 0;
         std::vector<double> decs, walls;
-        double parts[4] = {};  // the fastest drafted decode's draft, solve, check and scoring ms
+        double parts[4] = {};  // the fastest drafted decode's draft, solve, check and alternatives ms
         const bool cold_decode = !getenv("PA_DECODE_WARM");  // repetitions of one clip would otherwise reuse every state
         for (int r = 0; r < reps; ++r) {
             if (!gpu_mel && barg) memset(A + aMel, 0, (size_t) cTmb * F0 * 4);
@@ -1640,7 +1648,7 @@ int main(int argc, char ** argv) {
             if (!run_pass(g1, g2, wall, cpu)) return 1;
             if (r > 0 || reps == 1) {
                 best_gpu = std::min(best_gpu, g1);
-                if (dec_on && g2 < best_dec) { best_dec = g2; parts[0] = drafted.ms_draft; parts[1] = drafted.ms_solve; parts[2] = drafted.ms_check; parts[3] = drafted.ms_score; }
+                if (dec_on && g2 < best_dec) { best_dec = g2; parts[0] = drafted.ms_draft; parts[1] = drafted.ms_solve; parts[2] = drafted.ms_check; parts[3] = drafted.ms_fork; }
                 best_wall = std::min(best_wall, wall);
                 decs.push_back(g2);
                 walls.push_back(wall);
@@ -1655,9 +1663,9 @@ int main(int argc, char ** argv) {
                    qv.empty() ? "" : " ", qv.c_str(), Tm, Tv, T, n_disp, wbytes_pass / 1e6, (wsize - qsrc_bytes + qbytes) / 1e6, best_gpu);
         }
         if (last_dec_cpu && ane_dec.ready()) {
-            printf(", decode ANE min %.3f ms (%s: draft %.3f ms, %u calls %.3f ms, check %.3f ms; %u tokens drafted, %u exact steps, %u close, scoring %.3f ms)",
+            printf(", decode ANE min %.3f ms (%s: draft %.3f ms, %u calls %.3f ms, check %.3f ms; %u tokens drafted, %u exact steps, %u close, forks %.3f ms; %u in a row, %u forks, %u taken, %u columns)",
                    best_dec, ane_dec.label().c_str(), parts[0], drafted.calls, parts[1], parts[2], drafted.drafted,
-                   drafted.steps, drafted.close, parts[3]);
+                   drafted.steps, drafted.close, parts[3], drafted.longest, drafted.forked, drafted.taken, drafted.columns);
         } else if (last_dec_cpu) printf(", decode CPU min %.3f ms (%u LSTM steps, %u reused, %u joint frames)", best_dec, tdt_cpu.steps, tdt_cpu.reused, tdt_cpu.frames);
         else if (dec_on) printf(", decode GPU min %.3f ms (%u of %d slots, %d chunks)", best_dec, CT->slots, last_slots, last_chunks);
         auto median = [](std::vector<double> & v) { if (v.empty()) return 0.0; std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end()); return v[v.size() / 2]; };

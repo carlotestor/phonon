@@ -12,13 +12,16 @@ struct DecoderConfig {
     uint32_t iters = 6;    // fixed-point iterations per layer
     uint32_t levels = 3;   // the cell recurrence is exact over 2^levels columns per iteration
     bool slices = false;   // shift columns by slice + concat instead of a depthwise conv
+    bool forks = false;    // columns may follow any earlier one: adds start_in, keep_in and link_in
     WeightMode mode = WeightMode::Fp16;
     uint32_t SD() const { return 4 * HD; }  // state vector: h0 c0 h1 c1
 };
 
 // Inputs: emb_in [1,HD,1,K] token embeddings, guess_in [1,SD,1,K] estimated states after each token, root_in [1,SD,1,1]
 // the state before the first. Outputs: row_out [1,HD,1,K] joint.pred rows, lstm_out [1,SD,1,K] states, step_out [1,2,1,K]
-// each layer's largest change of h in its last iteration. Column k depends only on columns 0 .. k.
+// each layer's largest change of h in its last iteration. Column k depends only on columns 0 .. k. With forks, start_in
+// [1,1,1,K] is 1 where a column follows the root, keep_in [1,1,1,K] where it follows its left neighbour, and link_in
+// [1,1,K,K] at (p, k) where it follows another column p.
 inline bool build_decoder_mlpackage(const std::string & pkg_dir, const uint16_t * wptr,
                                     const std::map<std::string, uint32_t> & woff, const DecoderConfig & c) {
     auto W = [&](const std::string & n) -> const uint16_t * {
@@ -44,7 +47,7 @@ inline bool build_decoder_mlpackage(const std::string & pkg_dir, const uint16_t 
     const uint16_t one = f32_to_f16(1.f);
     std::vector<uint16_t> first(K, 0u);
     first[0] = one;
-    const std::string c_first = mb.c_blob_f16(first.data(), { 1, 1, 1, K });
+    const std::string c_first = c.forks ? "start_in" : mb.c_blob_f16(first.data(), { 1, 1, 1, K });  // columns that follow the root
     std::vector<std::string> shifter(c.levels + 1);  // [i]: moves columns 2^i to the right, filling with zeros
     for (uint32_t i = 0; i <= c.levels; ++i) {
         const uint32_t d = 1u << i;
@@ -76,11 +79,18 @@ inline bool build_decoder_mlpackage(const std::string & pkg_dir, const uint16_t 
         const std::string w = mb.c_weight_1x1(wh, G4, HD, c.mode, 0, false);
         const std::string hr = mul(h_root, c_first, hd), cr = mul(c_root, c_first, hd);
         for (uint32_t it = 0; it < c.iters; ++it) {
-            const std::string prev = add(shift(h, 0), hr, hd);
+            std::string prev = add(shift(h, 0), hr, hd), cp = cr;
+            if (c.forks) {  // h and c of the columns forked from, out of the previous iterate
+                const S wide = { 1, 2 * HD, 1, K }, flat = { 1, 1, 2 * HD, K };
+                const auto l = mb.op_split(mb.op_reshape(mb.op_matmul(mb.op_reshape(mb.op_concat(h, cc, 1, wide), flat), "link_in", false, false, flat), wide), 2, 1, hd);
+                prev = add(add(mul(shift(h, 0), "keep_in", hd), l[0], hd), hr, hd);
+                cp = add(l[1], cr, hd);
+            }
             const auto g = mb.op_split(add(x, mb.op_conv1x1(prev, w, "", g4), g4), 4, 1, hd);  // i f g o
             std::string u = mul(mb.op_unary("sigmoid", g[0], hd), mb.op_unary("tanh", g[2], hd), hd);
             std::string f = mb.op_unary("sigmoid", g[1], hd);
-            u = add(u, mul(f, cr, hd), hd);
+            u = add(u, mul(f, cp, hd), hd);
+            if (c.forks) f = mul(f, "keep_in", hd);  // nothing passes a chain's start
             for (uint32_t l = 0; l < c.levels; ++l) {  // u, f: the recurrence composed over the last 2^l columns
                 const std::string us = shift(u, l), fs = shift(f, l);
                 u = add(u, mul(f, us, hd), hd);
@@ -99,7 +109,9 @@ inline bool build_decoder_mlpackage(const std::string & pkg_dir, const uint16_t 
     mb.op_concat({ h0, c0, h1, c1 }, 1, sv, "lstm_out");
     mb.op_concat(steps, 1, { 1, 2, 1, K }, "step_out");
     if (!blobs.close() || !mb.ok()) return false;
-    return write_mlpackage(pkg_dir, mb.finish({ { "emb_in", hd }, { "guess_in", sv }, { "root_in", { 1, SD, 1, 1 } } },
+    std::vector<std::pair<std::string, S>> in = { { "emb_in", hd }, { "guess_in", sv }, { "root_in", { 1, SD, 1, 1 } } };
+    if (c.forks) { in.push_back({ "start_in", row }); in.push_back({ "keep_in", row }); in.push_back({ "link_in", { 1, 1, K, K } }); }
+    return write_mlpackage(pkg_dir, mb.finish(in,
                                               { { "row_out", hd }, { "lstm_out", sv }, { "step_out", { 1, 2, 1, K } } }, false));
 }
 
